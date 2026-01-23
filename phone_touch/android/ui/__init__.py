@@ -1,7 +1,7 @@
 """
 Android UI automation utilities.
 
-Provides UIAutomator integration and UI element interaction.
+Provides UIAutomator integration, element finding, and UI interactions.
 """
 
 from phone_touch.android.ui.automator import (
@@ -14,6 +14,7 @@ from phone_touch.android.ui.automator import (
 )
 
 __all__ = [
+    # Automator
     "UINode",
     "dump_ui_xml",
     "parse_uiautomator_nodes",
