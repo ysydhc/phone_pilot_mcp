@@ -15,11 +15,15 @@ from phone_touch.core.protocols import (
     AppDriver,
     DeviceDriver,
 )
+from phone_touch.core.skills import DeviceSkills
 
 __all__ = [
+    # Protocols
     "InputDriver",
     "ScreenDriver",
     "UIDriver",
     "AppDriver",
     "DeviceDriver",
+    # Skills
+    "DeviceSkills",
 ]
