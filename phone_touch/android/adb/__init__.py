@@ -1,23 +1,13 @@
 """
-ADB utilities for Android automation.
+ADB (Android Debug Bridge) utilities.
 
-Contains:
-- utils.py: ADB command wrappers
-- runner.py: Command execution
+Provides command execution, output parsing, and device communication.
 """
 
-from phone_touch.android.adb.utils import (
-    adb_executable,
-    adb_prefix,
-    wait_for_device,
-    push_script,
-)
 from phone_touch.android.adb.runner import CommandRunner
+from phone_touch.android.adb.parsers import parse_adb_devices
 
 __all__ = [
-    "adb_executable",
-    "adb_prefix",
-    "wait_for_device",
-    "push_script",
     "CommandRunner",
+    "parse_adb_devices",
 ]
