@@ -1,3 +1,4 @@
 [console_scripts]
+android-touch-mcp = phone_touch.cli:main
 phone-touch-call = phone_touch.mcp_call:main
 phone-touch-mcp = phone_touch.cli:main
