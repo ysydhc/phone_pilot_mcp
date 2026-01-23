@@ -21,7 +21,7 @@ import anyio
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from android_tool.adb_utils import adb_executable
+from phone_touch.android.adb.utils import adb_executable
 
 
 def _parse_json_arg(s: str) -> dict[str, Any]:
