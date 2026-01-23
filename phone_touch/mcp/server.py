@@ -85,9 +85,9 @@ async def phone_list_devices() -> dict:
             "devices": [{"serial": str, "status": str, "platform": str}]
         }
     """
-    from android_tool.adb_utils import adb_executable
-    from android_tool.runner import CommandRunner
-    from android_tool.adb_parsers import parse_adb_devices
+    from phone_touch.android.adb.utils import adb_executable
+    from phone_touch.android.adb.runner import CommandRunner
+    from phone_touch.android.adb.parsers import parse_adb_devices
     
     proc = CommandRunner.run([adb_executable(), "devices", "-l"], check=False)
     devices = parse_adb_devices(proc.stdout or "")
