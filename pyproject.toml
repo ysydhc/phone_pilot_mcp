@@ -1,7 +1,7 @@
 [project]
 name = "phone-touch"
-version = "0.1.7"
-description = "Android touch record/replay via MCP + adb getevent + Monkey .mks"
+version = "0.2.0"
+description = "Multi-platform mobile automation via MCP - Android, iOS (planned), HarmonyOS (planned)"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -13,15 +13,21 @@ dependencies = [
 ]
 
 [project.scripts]
+# New unified entry point (recommended)
 phone-touch-mcp = "phone_touch.cli:main"
 phone-touch-call = "phone_touch.mcp_call:main"
+# Legacy entry point (deprecated, for backward compatibility)
+android-touch-mcp = "phone_touch.cli:main"
 
 [build-system]
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["android_tool*", "phone_touch*"]
+
 [tool.setuptools]
-packages = ["android_tool", "phone_touch"]
 py-modules = ["mcp_android"]
 
 
