@@ -1145,7 +1145,7 @@ def _find_lock_pattern_bounds_via_uiautomator(device_serial: Optional[str]) -> O
         return None
     try:
         # Lazy import to avoid circular deps.
-        from android_tool.uiautomator import dump_ui_xml, parse_uiautomator_nodes
+        from phone_touch.android.ui.automator import dump_ui_xml, parse_uiautomator_nodes
     except Exception:
         return None
 
@@ -1777,7 +1777,7 @@ def get_device_profile(device_serial: Optional[str]) -> dict:
 
     # From `adb devices -l`
     adb_info: dict[str, str] = {}
-    from android_tool.adb_utils import adb_executable
+    from phone_touch.android.adb.utils import adb_executable
 
     proc = CommandRunner.run([adb_executable(), "devices", "-l"], check=False)
     for d in parse_adb_devices(proc.stdout or ""):

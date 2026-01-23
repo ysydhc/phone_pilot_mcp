@@ -278,7 +278,7 @@ class WorkflowScreenRecorder:
         
         # Try to load device preferences (if device store is available)
         try:
-            from phone_touch.android.device.store import get_device_screenrecord_prefs, record_device_screenrecord_success
+            from phone_touch.android.device.store import get_device_screenrecord_prefs
             if self.device_serial and self.device_info_out_dir:
                 prefs = get_device_screenrecord_prefs(self.device_serial, out_dir=str(self.device_info_out_dir))
                 pref = prefs.get("preferred") if isinstance(prefs, dict) else None
@@ -289,22 +289,6 @@ class WorkflowScreenRecorder:
                     sz1 = (str(sz0).strip() if sz0 is not None else "") or None
                     if br1:
                         profiles.append((br1, sz1))
-        except ImportError:
-            # device.store not yet migrated, use fallback from android_tool
-            try:
-                from android_tool.device_store import get_device_screenrecord_prefs, record_device_screenrecord_success
-                if self.device_serial and self.device_info_out_dir:
-                    prefs = get_device_screenrecord_prefs(self.device_serial, out_dir=str(self.device_info_out_dir))
-                    pref = prefs.get("preferred") if isinstance(prefs, dict) else None
-                    if isinstance(pref, dict):
-                        br0 = pref.get("bit_rate")
-                        sz0 = pref.get("size")
-                        br1 = max(100_000, int(br0)) if br0 is not None else None
-                        sz1 = (str(sz0).strip() if sz0 is not None else "") or None
-                        if br1:
-                            profiles.append((br1, sz1))
-            except Exception:
-                pass
         except Exception:
             pass
 
@@ -422,19 +406,6 @@ class WorkflowScreenRecorder:
                             out_dir=str(self.device_info_out_dir),
                             source="workflow",
                         )
-                except ImportError:
-                    try:
-                        from android_tool.device_store import record_device_screenrecord_success
-                        if self.device_serial and self.device_info_out_dir:
-                            record_device_screenrecord_success(
-                                self.device_serial,
-                                bit_rate=int(bit_rate),
-                                size=size,
-                                out_dir=str(self.device_info_out_dir),
-                                source="workflow",
-                            )
-                    except Exception:
-                        pass
                 except Exception:
                     pass
 
