@@ -17,8 +17,8 @@ from phone_touch.core.protocols import (
     DeviceDriver,
 )
 
-# Import existing implementations
-from android_tool.android_device_utils import (
+# Import implementations from phone_touch
+from phone_touch.android.device.utils import (
     input_tap,
     input_swipe,
     input_long_press,
@@ -30,8 +30,8 @@ from android_tool.android_device_utils import (
     get_current_focus,
     get_screen_size as _get_screen_size,
 )
-from android_tool.screenshot import take_screenshot_png_bytes
-from android_tool.uiautomator import (
+from phone_touch.android.adb.screenshot import take_screenshot_png_bytes
+from phone_touch.android.ui.automator import (
     dump_ui_xml,
     parse_uiautomator_nodes,
     find_nodes,
@@ -98,8 +98,8 @@ class AndroidScreenDriver:
     def start_screenrecord(self, path: str, **kwargs) -> dict:
         """Start screen recording."""
         # Import here to avoid circular deps
-        from android_tool.adb_utils import adb_prefix
-        from android_tool.runner import CommandRunner
+        from phone_touch.android.adb.utils import adb_prefix
+        from phone_touch.android.adb.runner import CommandRunner
         import subprocess
         import time
         
@@ -132,8 +132,8 @@ class AndroidScreenDriver:
     def stop_screenrecord(self) -> dict:
         """Stop current screen recording."""
         import time
-        from android_tool.adb_utils import adb_prefix
-        from android_tool.runner import CommandRunner
+        from phone_touch.android.adb.utils import adb_prefix
+        from phone_touch.android.adb.runner import CommandRunner
         
         if self._recording_process is None:
             return {"ok": False, "error": "no_recording_in_progress"}
@@ -267,8 +267,8 @@ class AndroidAppDriver:
 
     def clear_data(self, package: str) -> dict:
         """Clear application data."""
-        from android_tool.adb_utils import adb_prefix
-        from android_tool.runner import CommandRunner
+        from phone_touch.android.adb.utils import adb_prefix
+        from phone_touch.android.adb.runner import CommandRunner
         
         proc = CommandRunner.run(
             adb_prefix(self._device_serial) + ["shell", "pm", "clear", package],

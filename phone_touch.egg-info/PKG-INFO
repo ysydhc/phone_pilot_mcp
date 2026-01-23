@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: phone-touch
-Version: 0.2.1
+Version: 0.2.2
 Summary: Multi-platform mobile automation via MCP - Android, iOS (planned), HarmonyOS (planned)
 Requires-Python: >=3.13
 Description-Content-Type: text/markdown
