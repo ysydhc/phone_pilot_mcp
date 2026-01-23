@@ -2,6 +2,9 @@
 
 多平台移动自动化框架，支持 Android（以及未来的 iOS 和 HarmonyOS）。
 
+> **注意**: 代码已从 `android_tool/` 迁移到 `phone_touch/`。
+> `android_tool/` 目录保留用于向后兼容，新代码应使用 `phone_touch.*` 导入。
+
 ## 架构概述
 
 ```
