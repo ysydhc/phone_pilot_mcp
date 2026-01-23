@@ -1,3 +1,54 @@
+# phone_touch - Multi-Platform Mobile Automation
+
+多平台移动自动化框架，支持 Android（以及未来的 iOS 和 HarmonyOS）。
+
+## 架构概述
+
+```
+phone_touch/
+├── core/                    # 核心协调层
+│   ├── protocols.py         # Driver 接口定义
+│   ├── skills.py            # 统一技能 API
+│   └── workflow/            # 工作流引擎
+├── extensions/              # 平台无关的扩展
+│   ├── vision/              # 图像处理（模板匹配、SIFT）
+│   ├── ocr/                 # 文字识别（Tesseract）
+│   └── diff/                # 截图对比
+├── android/                 # Android 平台实现
+├── ios/                     # iOS 平台（计划中）
+├── harmony/                 # HarmonyOS 平台（计划中）
+└── mcp/                     # MCP Server
+```
+
+### 新版 MCP Tools（推荐）
+
+新版工具使用 `phone_*` 前缀，支持多平台：
+
+```python
+# 基础操作
+phone_tap(device_serial, x, y, platform="android")
+phone_swipe(device_serial, x1, y1, x2, y2, platform="android")
+phone_screenshot(device_serial, platform="android")
+
+# UI 操作
+phone_find_element(device_serial, text_contains="设置")
+phone_find_and_tap(device_serial, query="确定")
+
+# 图像/OCR
+phone_find_image(device_serial, template_path="icon.png")
+phone_ocr_find(device_serial, query="登录", lang="chi_sim")
+
+# 应用管理
+phone_launch_app(device_serial, package="com.example.app")
+phone_force_stop(device_serial, package="com.example.app")
+```
+
+### 兼容性
+
+旧版 `android_*` 工具仍然可用，内部会转发到新架构。建议逐步迁移到 `phone_*` 命名。
+
+---
+
 ## Android 触摸录制 → Monkey `.mks`（Cursor MCP）
 
 这个 workspace 里提供了一个 MCP stdio server：`../mcp_android.py`，可以：
