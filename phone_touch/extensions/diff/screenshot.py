@@ -220,6 +220,76 @@ def _safe_name(s):
     return re.sub(r'[^\w\-_.]', '_', str(s))[:50]
 
 
+def save_baseline_impl(
+    device_serial: Optional[str],
+    name: str,
+    out_dir: str = "./recordings",
+    mask_regions: Optional[list[dict]] = None,
+) -> dict:
+    """
+    Save current screenshot as baseline.
+    保存当前截图作为基准。
+    
+    Args / 参数:
+    - device_serial: Device serial / 设备序列号
+    - name: Baseline name / 基准名称
+    - out_dir: Output directory / 输出目录
+    - mask_regions: Regions to mask (ignore in future comparisons) / 要遮罩的区域
+    
+    Returns / 返回:
+    - ok: bool
+    - baseline_path: str - Path to saved baseline / 基准文件路径
+    - name: str - Baseline name / 基准名称
+    - mask_regions: list - Applied mask regions / 应用的遮罩区域
+    """
+    if not device_serial:
+        return {"ok": False, "error": "device_serial_required"}
+    if not name:
+        return {"ok": False, "error": "name_required"}
+    
+    # Import here to avoid circular deps
+    from phone_touch.android.adb.screenshot import save_screenshot_png
+    from phone_touch.core.storage import iso_now
+    
+    out_root = _ensure_abs(out_dir)
+    baselines_dir = out_root / "baselines"
+    baselines_dir.mkdir(parents=True, exist_ok=True)
+    
+    safe = _safe_name(name)
+    baseline_path = baselines_dir / f"{safe}.png"
+    
+    try:
+        # Take screenshot
+        save_screenshot_png(device_serial, baseline_path)
+        
+        # If mask regions provided, save a metadata file
+        if mask_regions:
+            import json
+            meta_path = baselines_dir / f"{safe}.json"
+            meta = {
+                "name": name,
+                "baseline_path": str(baseline_path),
+                "mask_regions": mask_regions,
+                "created_at": iso_now(),
+                "device_serial": device_serial,
+            }
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        
+        return {
+            "ok": True,
+            "baseline_path": str(baseline_path),
+            "name": name,
+            "mask_regions": mask_regions or [],
+            "device_serial": device_serial,
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "error": "save_baseline_failed",
+            "detail": str(e),
+        }
+
+
 def compare_screenshots_impl(
     baseline_path: str,
     current_path: Optional[str] = None,

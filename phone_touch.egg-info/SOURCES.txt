@@ -11,6 +11,7 @@ android_tool/memory_analyze/meminfo.py
 phone_touch/__init__.py
 phone_touch/cli.py
 phone_touch/mcp_call.py
+phone_touch/run.py
 phone_touch.egg-info/PKG-INFO
 phone_touch.egg-info/SOURCES.txt
 phone_touch.egg-info/dependency_links.txt
