@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, asdict
+from typing import Optional
 
 
 @dataclass
@@ -247,3 +248,76 @@ def ocr_and_find(
             "error": "ocr_failed",
             "detail": str(e),
         }
+
+
+def ocr_screenshot_and_find(
+    device_serial: Optional[str],
+    *,
+    out_dir: str,
+    name: str,
+    query: str,
+    lang: str = "eng",
+    psm: int = 6,
+    exact: bool = False,
+    case_sensitive: bool = False,
+    limit: int = 10,
+) -> dict:
+    """
+    Take a screenshot to out_dir, OCR it, and find matching text boxes.
+    
+    Args:
+        device_serial: Android device serial
+        out_dir: Directory to save screenshot
+        name: Screenshot filename (without extension)
+        query: Text to search for
+        lang: Tesseract language code
+        psm: Page segmentation mode
+        exact: Require exact match
+        case_sensitive: Case-sensitive matching
+        limit: Maximum results
+        
+    Returns:
+        {
+            "ok": bool,
+            "screenshot_path": str,
+            "boxes_count": int,
+            "matches_count": int,
+            "matches": [...],
+        }
+    """
+    if not device_serial:
+        return {"ok": False, "error": "device_serial is required"}
+    
+    # Import here to avoid circular deps
+    from phone_touch.android.adb.screenshot import save_screenshot_png
+    
+    out_root = pathlib.Path(out_dir).expanduser().resolve()
+    out_path = out_root / f"{name}.png"
+    out_root.mkdir(parents=True, exist_ok=True)
+    save_screenshot_png(device_serial, out_path)
+
+    tsv = _run_tesseract_tsv(out_path, lang=lang, psm=psm)
+    boxes = _parse_tesseract_tsv(tsv)
+    
+    # Convert to dict for find_text
+    box_dicts = [b.to_dict() for b in boxes]
+    hits = find_text(
+        box_dicts,
+        query=query,
+        exact=exact,
+        case_sensitive=case_sensitive,
+        limit=limit,
+    )
+    return {
+        "ok": True,
+        "device_serial": device_serial,
+        "screenshot_path": str(out_path),
+        "lang": lang,
+        "psm": int(psm),
+        "query": query,
+        "exact": bool(exact),
+        "case_sensitive": bool(case_sensitive),
+        "boxes_count": len(boxes),
+        "matches_count": len(hits),
+        "matches": hits,
+    }

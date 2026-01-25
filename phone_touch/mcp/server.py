@@ -817,9 +817,9 @@ async def android_screenshot(device_serial: str, save_path: Optional[str] = None
 # Server Entry Point
 # =============================================================================
 
-def run_server():
+def run_server(transport: str = "stdio"):
     """Run the MCP server."""
-    mcp.run()
+    mcp.run(transport)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ Platform-agnostic: operates on bytes, no device dependencies.
 
 from __future__ import annotations
 
+import pathlib
 from dataclasses import dataclass, asdict
 from typing import Optional
 
@@ -96,6 +97,50 @@ def _annotate_boxes_on_bgr(
         cv2.putText(vis, label, (x1, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4, cv2.LINE_AA)
         cv2.putText(vis, label, (x1, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2, cv2.LINE_AA)
     return vis
+
+
+def annotate_boxes_on_image_file(
+    *,
+    image_path: str,
+    boxes: list[dict],
+) -> dict:
+    """
+    本地图片标注 box，返回标注 PNG bytes。
+    Draw boxes on a local image and return annotated PNG bytes.
+
+    用法/Usage:
+    - annotate_boxes_on_image_file(image_path="x.png", boxes=[{"x":1,"y":2,"w":3,"h":4,"label":"#0"}])
+
+    返回/Returns:
+    - ok, image_path, boxes, annotated_png
+    """
+    p = pathlib.Path(str(image_path)).expanduser().resolve()
+    if not p.exists():
+        return {"ok": False, "error": "image_not_found", "image_path": str(p)}
+    img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+    if img is None:
+        return {"ok": False, "error": "failed_to_read_image", "image_path": str(p)}
+    out_boxes: list[Box] = []
+    for i, b in enumerate(boxes or []):
+        if not isinstance(b, dict):
+            continue
+        try:
+            x = int(b.get("x", 0))
+            y = int(b.get("y", 0))
+            w = int(b.get("w", 0))
+            h = int(b.get("h", 0))
+        except Exception:
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        label = b.get("label")
+        if label is None:
+            # Provide a default label for convenience
+            label = f"#{i}"
+        out_boxes.append(Box(x=x, y=y, w=w, h=h, label=str(label)))
+    annotated = _annotate_boxes_on_bgr(img, out_boxes)
+    png = encode_bgr_to_png_bytes(annotated)
+    return {"ok": True, "image_path": str(p), "count": len(out_boxes), "boxes": [b.to_dict() for b in out_boxes], "annotated_png": png}
 
 
 def is_mostly_black(

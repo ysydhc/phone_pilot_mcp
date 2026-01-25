@@ -26,7 +26,8 @@ from phone_touch.android.ui.clicker import Clicker
 from phone_touch.core.storage import append_jsonl, ensure_abs, iso_now, now_dirname, now_ts, safe_name
 from phone_touch.android.adb.screenshot import save_screenshot_png, take_screenshot_png_bytes
 from phone_touch.android.ui.automator import UINode, dump_ui_xml, find_nodes, parse_uiautomator_nodes, pick_scrollable_bounds, ui_signature
-from phone_touch.extensions.vision.template import annotate_boxes_on_image_file, find_template_on_screen_with_fallback
+from phone_touch.extensions.vision.template import find_template_on_screen_with_fallback
+from phone_touch.extensions.vision.annotate import annotate_boxes_on_image_file
 from phone_touch.extensions.ocr.tesseract import ocr_screenshot_and_find
 
 
