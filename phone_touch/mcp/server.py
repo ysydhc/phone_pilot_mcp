@@ -790,6 +790,481 @@ async def phone_compare_screenshot(
 
 
 # =============================================================================
+# Workflow Tools
+# =============================================================================
+
+@mcp.tool()
+async def phone_run_workflow(
+    device_serial: Optional[str] = None,
+    out_dir: str = "./recordings",
+    name: str = "workflow",
+    steps: Optional[list[dict]] = None,
+    clear_logcat_first: bool = True,
+    final_collect_artifacts: bool = True,
+    logcat_lines: int = 5000,
+    logcat_filter_spec: Optional[str] = None,
+    logcat_tag_filter: Optional[str] = None,
+    logcat_package: Optional[str] = None,
+    record_screen: bool = False,
+    screenrecord_bit_rate: int = 8_000_000,
+    screenrecord_size: Optional[str] = None,
+    screenrecord_segment_limit_s: int = 170,
+    retry_on_fail_clear_cache: bool = False,
+    workflow_retry_times: int = 3,
+) -> dict:
+    """
+    Execute a structured workflow (chain multiple tools into a test).
+    执行一个"结构化工作流"（用于把多个 tool 能力串联成一次测试）。
+
+    Design goal / 设计目标:
+    - AI translates natural language tasks into `steps` (JSON) / AI 把自然语言任务翻译成 steps
+    - Single call executes and persists artifacts / 一次调用即可执行并自动落盘产物
+
+    Output directory / 输出目录:
+    - `<out_dir>/workflows/<timestamp>_<serial>_<name>_<workflow_id>/`
+      - `run.json`: Step event log (JSONL) / 每步事件日志
+      - `meta.json`: Workflow summary / 工作流汇总
+      - `steps/`: Screenshots per step / 按步骤截图
+      - `artifacts/`: Final artifacts / 最终归档
+      - `screenrecord/`: Screen recording / 屏幕录制
+
+    Step types / 步骤类型:
+    - reset_home, restart_app, open_deeplink, sleep
+    - find_and_tap, find_image_and_tap, tap, input_text
+    - screenshot, collect_artifacts, replay_recording
+    - if/elif/else, repeat, break, continue, set_vars, assert
+    - wait_for_logcat: 等待日志输出指定内容
+    - Memory: trigger_gc, dump_hprof, analyze_hprof, diff_hprof
+    """
+    from phone_touch.core.workflow.executor import android_run_workflow as _run_workflow_impl
+    return await _run_workflow_impl(
+        device_serial=device_serial,
+        out_dir=out_dir,
+        name=name,
+        steps=steps,
+        clear_logcat_first=clear_logcat_first,
+        final_collect_artifacts=final_collect_artifacts,
+        logcat_lines=logcat_lines,
+        logcat_filter_spec=logcat_filter_spec,
+        logcat_tag_filter=logcat_tag_filter,
+        logcat_package=logcat_package,
+        record_screen=record_screen,
+        screenrecord_bit_rate=screenrecord_bit_rate,
+        screenrecord_size=screenrecord_size,
+        screenrecord_segment_limit_s=screenrecord_segment_limit_s,
+        retry_on_fail_clear_cache=retry_on_fail_clear_cache,
+        workflow_retry_times=workflow_retry_times,
+    )
+
+
+@mcp.tool()
+async def phone_run_script(
+    file_path: str,
+    device_serial: Optional[str] = None,
+    out_dir: str = "./recordings",
+    name: Optional[str] = None,
+    clear_logcat_first: bool = True,
+    final_collect_artifacts: bool = True,
+    logcat_lines: int = 5000,
+    logcat_filter_spec: Optional[str] = None,
+    logcat_tag_filter: Optional[str] = None,
+    logcat_package: Optional[str] = None,
+    record_screen: bool = False,
+    screenrecord_bit_rate: int = 8_000_000,
+    screenrecord_size: Optional[str] = None,
+    screenrecord_segment_limit_s: int = 170,
+    initial_vars: Optional[dict] = None,
+    retry_on_fail_clear_cache: bool = False,
+    workflow_retry_times: int = 3,
+) -> dict:
+    """
+    Run a workflow script from file (.json or .script).
+    从文件运行工作流脚本。
+    
+    Script formats:
+    - .json: JSON array of steps / JSON 步骤数组
+    - .script: Simple text format / 简单文本格式
+    
+    Args:
+        file_path: Path to script file / 脚本文件路径
+        device_serial: Device serial / 设备序列号
+        out_dir: Output directory / 输出目录
+        name: Workflow name / 工作流名称
+        initial_vars: Initial variables / 初始变量
+    """
+    from phone_touch.core.workflow import load_workflow
+    from phone_touch.core.workflow.executor import android_run_workflow as _run_workflow_impl
+    
+    p = pathlib.Path(file_path).expanduser().resolve()
+    if not p.exists():
+        return {"ok": False, "error": "file_not_found", "file_path": str(p)}
+    
+    wf = load_workflow(str(p))
+    if not wf.get("ok"):
+        return wf
+    
+    steps = wf.get("steps", [])
+    wf_name = name or wf.get("name") or p.stem
+    
+    return await _run_workflow_impl(
+        device_serial=device_serial,
+        out_dir=out_dir,
+        name=wf_name,
+        steps=steps,
+        clear_logcat_first=clear_logcat_first,
+        final_collect_artifacts=final_collect_artifacts,
+        logcat_lines=logcat_lines,
+        logcat_filter_spec=logcat_filter_spec,
+        logcat_tag_filter=logcat_tag_filter,
+        logcat_package=logcat_package,
+        record_screen=record_screen,
+        screenrecord_bit_rate=screenrecord_bit_rate,
+        screenrecord_size=screenrecord_size,
+        screenrecord_segment_limit_s=screenrecord_segment_limit_s,
+        initial_vars=initial_vars,
+        retry_on_fail_clear_cache=retry_on_fail_clear_cache,
+        workflow_retry_times=workflow_retry_times,
+    )
+
+
+@mcp.tool()
+async def phone_convert_script(
+    input_path: str,
+    output_path: Optional[str] = None,
+    output_format: str = "json",
+) -> dict:
+    """
+    Convert workflow script between formats.
+    转换工作流脚本格式。
+    
+    Args:
+        input_path: Input file path / 输入文件路径
+        output_path: Output file path (optional) / 输出文件路径
+        output_format: Output format (json or script) / 输出格式
+    """
+    from phone_touch.core.workflow import load_workflow, workflow_to_script
+    import json
+    
+    p = pathlib.Path(input_path).expanduser().resolve()
+    if not p.exists():
+        return {"ok": False, "error": "file_not_found", "input_path": str(p)}
+    
+    wf = load_workflow(str(p))
+    if not wf.get("ok"):
+        return wf
+    
+    steps = wf.get("steps", [])
+    
+    if output_format == "script":
+        content = workflow_to_script(steps)
+        ext = ".script"
+    else:
+        content = json.dumps(steps, ensure_ascii=False, indent=2)
+        ext = ".json"
+    
+    if output_path:
+        out_p = pathlib.Path(output_path).expanduser().resolve()
+    else:
+        out_p = p.with_suffix(ext)
+    
+    out_p.write_text(content, encoding="utf-8")
+    
+    return {
+        "ok": True,
+        "input_path": str(p),
+        "output_path": str(out_p),
+        "output_format": output_format,
+        "steps_count": len(steps),
+    }
+
+
+@mcp.tool()
+async def phone_runlog_summarize(
+    workflow_dir: str,
+    run_log_file: str = "run.json",
+) -> dict:
+    """
+    Summarize workflow run log.
+    汇总工作流运行日志。
+    
+    Args:
+        workflow_dir: Workflow output directory / 工作流输出目录
+        run_log_file: Run log file name / 运行日志文件名
+    """
+    from phone_touch.core.workflow.tools import android_runlog_summarize
+    return await asyncio.to_thread(
+        android_runlog_summarize,
+        workflow_dir=workflow_dir,
+        run_log_file=run_log_file,
+    )
+
+
+@mcp.tool()
+async def phone_workflow_doc_save(
+    device_serial: Optional[str] = None,
+    doc_text: str = "",
+    name: str = "workflow",
+    out_dir: str = "./recordings",
+) -> dict:
+    """
+    Save workflow documentation.
+    保存工作流文档。
+    
+    Args:
+        device_serial: Device serial / 设备序列号
+        doc_text: Workflow documentation text / 工作流文档文本
+        name: Document name / 文档名称
+        out_dir: Output directory / 输出目录
+    """
+    from phone_touch.core.storage import ensure_abs, safe_name, now_dirname
+    
+    out_root = ensure_abs(out_dir)
+    docs_dir = out_root / "workflow_docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    
+    ts = now_dirname()
+    safe = safe_name(name)
+    doc_path = docs_dir / f"{ts}_{safe}.md"
+    doc_path.write_text(doc_text, encoding="utf-8")
+    
+    return {
+        "ok": True,
+        "doc_path": str(doc_path),
+        "name": name,
+        "device_serial": device_serial,
+    }
+
+
+@mcp.tool()
+async def phone_workflow_docs_list(
+    out_dir: str = "./recordings",
+) -> dict:
+    """
+    List saved workflow documents.
+    列出保存的工作流文档。
+    """
+    from phone_touch.core.storage import ensure_abs
+    
+    out_root = ensure_abs(out_dir)
+    docs_dir = out_root / "workflow_docs"
+    
+    if not docs_dir.exists():
+        return {"ok": True, "docs": [], "count": 0}
+    
+    docs = []
+    for f in sorted(docs_dir.glob("*.md"), reverse=True):
+        docs.append({
+            "name": f.stem,
+            "path": str(f),
+            "size": f.stat().st_size,
+        })
+    
+    return {"ok": True, "docs": docs, "count": len(docs)}
+
+
+@mcp.tool()
+async def phone_parse_workflow_doc(
+    doc_path: str,
+) -> dict:
+    """
+    Parse workflow documentation into steps.
+    解析工作流文档为步骤。
+    """
+    from phone_touch.core.workflow import parse_workflow_doc, load_workflow_doc_text
+    
+    p = pathlib.Path(doc_path).expanduser().resolve()
+    if not p.exists():
+        return {"ok": False, "error": "file_not_found", "doc_path": str(p)}
+    
+    text = load_workflow_doc_text(str(p))
+    steps = parse_workflow_doc(text)
+    
+    return {
+        "ok": True,
+        "doc_path": str(p),
+        "steps": steps,
+        "steps_count": len(steps),
+    }
+
+
+@mcp.tool()
+async def phone_run_workflow_from_doc(
+    doc_path: str,
+    device_serial: Optional[str] = None,
+    out_dir: str = "./recordings",
+    name: Optional[str] = None,
+    clear_logcat_first: bool = True,
+    final_collect_artifacts: bool = True,
+    record_screen: bool = False,
+) -> dict:
+    """
+    Run workflow from documentation file.
+    从文档文件运行工作流。
+    """
+    from phone_touch.core.workflow import parse_workflow_doc, load_workflow_doc_text
+    from phone_touch.core.workflow.executor import android_run_workflow as _run_workflow_impl
+    
+    p = pathlib.Path(doc_path).expanduser().resolve()
+    if not p.exists():
+        return {"ok": False, "error": "file_not_found", "doc_path": str(p)}
+    
+    text = load_workflow_doc_text(str(p))
+    steps = parse_workflow_doc(text)
+    
+    if not steps:
+        return {"ok": False, "error": "no_steps_parsed", "doc_path": str(p)}
+    
+    wf_name = name or p.stem
+    
+    return await _run_workflow_impl(
+        device_serial=device_serial,
+        out_dir=out_dir,
+        name=wf_name,
+        steps=steps,
+        clear_logcat_first=clear_logcat_first,
+        final_collect_artifacts=final_collect_artifacts,
+        record_screen=record_screen,
+    )
+
+
+@mcp.tool()
+async def phone_recordings_list(
+    out_dir: str = "./recordings",
+    limit: int = 50,
+) -> dict:
+    """
+    List recorded workflows and touch recordings.
+    列出录制的工作流和触摸录制。
+    """
+    from phone_touch.core.storage import ensure_abs
+    
+    out_root = ensure_abs(out_dir)
+    
+    recordings = []
+    
+    # List workflow recordings
+    workflows_dir = out_root / "workflows"
+    if workflows_dir.exists():
+        for d in sorted(workflows_dir.iterdir(), reverse=True):
+            if d.is_dir():
+                meta_path = d / "meta.json"
+                recordings.append({
+                    "type": "workflow",
+                    "name": d.name,
+                    "path": str(d),
+                    "has_meta": meta_path.exists(),
+                })
+                if len(recordings) >= limit:
+                    break
+    
+    return {
+        "ok": True,
+        "recordings": recordings[:limit],
+        "count": len(recordings),
+        "out_dir": str(out_root),
+    }
+
+
+@mcp.tool()
+async def phone_recordings_get(
+    recording_key: str,
+    out_dir: str = "./recordings",
+) -> dict:
+    """
+    Get recording details by key.
+    根据键获取录制详情。
+    """
+    from phone_touch.core.storage import load_recording_by_key
+    return await asyncio.to_thread(
+        load_recording_by_key,
+        recording_key,
+        out_dir,
+    )
+
+
+@mcp.tool()
+async def phone_replay_recording(
+    recording_key: str,
+    device_serial: Optional[str] = None,
+    out_dir: str = "./recordings",
+    speed: float = 1.0,
+) -> dict:
+    """
+    Replay a recorded touch sequence.
+    重放录制的触摸序列。
+    
+    Args:
+        recording_key: Recording key/name / 录制键/名称
+        device_serial: Device serial / 设备序列号
+        out_dir: Recordings directory / 录制目录
+        speed: Playback speed multiplier / 播放速度倍数
+    """
+    from phone_touch.core.storage import load_recording_by_key
+    from phone_touch.android.recording.touch import push_script
+    from phone_touch.android.touch.monkey import MonkeyRunner
+    
+    rec = load_recording_by_key(recording_key, out_dir)
+    if not rec.get("ok"):
+        return rec
+    
+    mks_data = rec.get("mks_data")
+    if not mks_data:
+        return {"ok": False, "error": "no_mks_data", "recording_key": recording_key}
+    
+    if not device_serial:
+        return {"ok": False, "error": "device_serial_required"}
+    
+    # Scale timing by speed
+    if speed != 1.0:
+        for event in mks_data:
+            if "t" in event:
+                event["t"] = int(event["t"] / speed)
+    
+    # Push and run
+    result = push_script(device_serial, mks_data)
+    if not result.get("ok"):
+        return result
+    
+    remote_path = result.get("remote_path")
+    runner = MonkeyRunner(device_serial)
+    run_result = runner.run_script(remote_path)
+    
+    return {
+        "ok": run_result.get("ok", False),
+        "device_serial": device_serial,
+        "recording_key": recording_key,
+        "speed": speed,
+        "run_result": run_result,
+    }
+
+
+@mcp.tool()
+async def phone_push_and_run_monkey(
+    device_serial: str,
+    script_path: str,
+) -> dict:
+    """
+    Push and run a Monkey script on device.
+    推送并运行 Monkey 脚本。
+    """
+    from phone_touch.android.touch.monkey import MonkeyRunner
+    
+    p = pathlib.Path(script_path).expanduser().resolve()
+    if not p.exists():
+        return {"ok": False, "error": "script_not_found", "script_path": str(p)}
+    
+    runner = MonkeyRunner(device_serial)
+    result = runner.push_and_run(str(p))
+    
+    return {
+        "ok": result.get("ok", False),
+        "device_serial": device_serial,
+        "script_path": str(p),
+        **result,
+    }
+
+
+# =============================================================================
 # Backward Compatibility (Deprecated android_* tools)
 # =============================================================================
 
@@ -811,6 +1286,105 @@ async def android_swipe(
 async def android_screenshot(device_serial: str, save_path: Optional[str] = None) -> dict:
     """[Deprecated] Use phone_screenshot instead. 请使用 phone_screenshot。"""
     return await phone_screenshot(device_serial, platform="android", save_path=save_path)
+
+
+@mcp.tool()
+async def android_run_workflow(
+    device_serial: Optional[str] = None,
+    out_dir: str = "./recordings",
+    name: str = "workflow",
+    steps: Optional[list[dict]] = None,
+    clear_logcat_first: bool = True,
+    final_collect_artifacts: bool = True,
+    logcat_lines: int = 5000,
+    logcat_filter_spec: Optional[str] = None,
+    logcat_tag_filter: Optional[str] = None,
+    logcat_package: Optional[str] = None,
+    record_screen: bool = False,
+    screenrecord_bit_rate: int = 8_000_000,
+    screenrecord_size: Optional[str] = None,
+    screenrecord_segment_limit_s: int = 170,
+    retry_on_fail_clear_cache: bool = False,
+    workflow_retry_times: int = 3,
+) -> dict:
+    """[Deprecated] Use phone_run_workflow instead."""
+    return await phone_run_workflow(
+        device_serial=device_serial,
+        out_dir=out_dir,
+        name=name,
+        steps=steps,
+        clear_logcat_first=clear_logcat_first,
+        final_collect_artifacts=final_collect_artifacts,
+        logcat_lines=logcat_lines,
+        logcat_filter_spec=logcat_filter_spec,
+        logcat_tag_filter=logcat_tag_filter,
+        logcat_package=logcat_package,
+        record_screen=record_screen,
+        screenrecord_bit_rate=screenrecord_bit_rate,
+        screenrecord_size=screenrecord_size,
+        screenrecord_segment_limit_s=screenrecord_segment_limit_s,
+        retry_on_fail_clear_cache=retry_on_fail_clear_cache,
+        workflow_retry_times=workflow_retry_times,
+    )
+
+
+@mcp.tool()
+async def android_run_script(
+    file_path: str,
+    device_serial: Optional[str] = None,
+    out_dir: str = "./recordings",
+    name: Optional[str] = None,
+    clear_logcat_first: bool = True,
+    final_collect_artifacts: bool = True,
+    record_screen: bool = False,
+) -> dict:
+    """[Deprecated] Use phone_run_script instead."""
+    return await phone_run_script(
+        file_path=file_path,
+        device_serial=device_serial,
+        out_dir=out_dir,
+        name=name,
+        clear_logcat_first=clear_logcat_first,
+        final_collect_artifacts=final_collect_artifacts,
+        record_screen=record_screen,
+    )
+
+
+@mcp.tool()
+async def android_runlog_summarize(
+    workflow_dir: str,
+    run_log_file: str = "run.json",
+) -> dict:
+    """[Deprecated] Use phone_runlog_summarize instead."""
+    return await phone_runlog_summarize(
+        workflow_dir=workflow_dir,
+        run_log_file=run_log_file,
+    )
+
+
+@mcp.tool()
+async def android_recordings_list(
+    out_dir: str = "./recordings",
+    limit: int = 50,
+) -> dict:
+    """[Deprecated] Use phone_recordings_list instead."""
+    return await phone_recordings_list(out_dir=out_dir, limit=limit)
+
+
+@mcp.tool()
+async def android_replay_recording(
+    recording_key: str,
+    device_serial: Optional[str] = None,
+    out_dir: str = "./recordings",
+    speed: float = 1.0,
+) -> dict:
+    """[Deprecated] Use phone_replay_recording instead."""
+    return await phone_replay_recording(
+        recording_key=recording_key,
+        device_serial=device_serial,
+        out_dir=out_dir,
+        speed=speed,
+    )
 
 
 # =============================================================================
