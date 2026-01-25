@@ -427,3 +427,273 @@ def match_template(
         "count": len(matches),
         "matches": [m.to_dict() for m in matches],
     }
+
+
+# -----------------------------------------------------------------------------
+# Feature matching (SIFT)
+# -----------------------------------------------------------------------------
+
+def _find_icon_with_features_on_bgr(
+    tmpl_bgr,
+    screen_bgr,
+    ratio_thresh: float = 0.7,
+    min_inliers: int = 0,
+) -> tuple[bool, Optional[np.ndarray], Optional[np.ndarray]]:
+    """
+    Feature-based icon matching using SIFT.
+    Returns (ok, homography_matrix, inlier_mask).
+    """
+    cv2, np = _require_cv2()
+    
+    try:
+        sift = cv2.SIFT_create()
+    except Exception:
+        return False, None, None
+    
+    tmpl_gray = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
+    screen_gray = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2GRAY)
+    
+    kp1, des1 = sift.detectAndCompute(tmpl_gray, None)
+    kp2, des2 = sift.detectAndCompute(screen_gray, None)
+    
+    if des1 is None or des2 is None or len(kp1) < 4 or len(kp2) < 4:
+        return False, None, None
+    
+    FLANN_INDEX_KDTREE = 1
+    index_params = dict(algorithm=FLANN_INDEX_KDTREE, trees=5)
+    search_params = dict(checks=50)
+    flann = cv2.FlannBasedMatcher(index_params, search_params)
+    
+    matches = flann.knnMatch(des1, des2, k=2)
+    
+    good = []
+    for m_n in matches:
+        if len(m_n) == 2:
+            m, n = m_n
+            if m.distance < ratio_thresh * n.distance:
+                good.append(m)
+    
+    if len(good) < max(4, min_inliers):
+        return False, None, None
+    
+    src_pts = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+    dst_pts = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    
+    H, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
+    
+    if H is None or mask is None:
+        return False, None, None
+    
+    inlier_count = int(mask.sum())
+    if inlier_count < max(4, min_inliers):
+        return False, None, None
+    
+    return True, H, mask
+
+
+def find_template_on_screen_with_fallback(
+    device_serial: Optional[str],
+    *,
+    template_path: str,
+    threshold: float = 0.85,
+    grayscale: bool = True,
+    roi: Optional[tuple[int, int, int, int]] = None,
+    scales: Optional[list[float]] = None,
+    method: str = "ccoeff_normed",
+    max_results: int = 5,
+    feature_enabled: bool = True,
+    feature_ratio_thresh: float = 0.7,
+    feature_min_inliers: int = 0,
+    debug_annotate: bool = False,
+    out_dir: str = "./recordings",
+    name: Optional[str] = None,
+) -> dict:
+    """
+    统一找图入口：先特征匹配(SIFT)，失败后再模板匹配。
+    Unified entry: feature match (SIFT) first, then template matching.
+
+    用法/Usage:
+    - find_template_on_screen_with_fallback(device_serial, template_path, threshold=0.85, roi=[x,y,w,h])
+
+    返回/Returns:
+    - ok
+    - matches: list of match boxes (x,y,w,h,score,scale,center_x/center_y)
+    - method_used: "sift_features" or "template"
+    """
+    import pathlib
+    import datetime
+    import re
+    
+    cv2, np = _require_cv2()
+    
+    if not device_serial:
+        return {"ok": False, "error": "device_serial is required"}
+
+    tmpl_path = pathlib.Path(template_path).expanduser().resolve()
+    if not tmpl_path.exists():
+        return {"ok": False, "error": "template_not_found", "template_path": str(tmpl_path)}
+
+    # Import screenshot function
+    from phone_touch.android.adb.screenshot import take_screenshot_png_bytes
+    from phone_touch.extensions.vision.annotate import is_mostly_black, annotate_boxes, Box
+    
+    png = take_screenshot_png_bytes(device_serial)
+    screen_bgr = decode_png_to_bgr(png)
+    
+    # Check for black screen
+    black_check = is_mostly_black(png)
+    if black_check.get("is_black"):
+        return {
+            "ok": False,
+            "device_serial": device_serial,
+            "error": "screenshot_black",
+            "stats": black_check,
+            "note": "截图几乎全黑；可能是锁屏/安全页面(FLAG_SECURE)/渲染瞬间。",
+        }
+
+    # Load template
+    tmpl_bgr = cv2.imread(str(tmpl_path), cv2.IMREAD_COLOR)
+    if tmpl_bgr is None:
+        return {"ok": False, "error": "failed_to_load_template", "template_path": str(tmpl_path)}
+
+    # ROI crop (screen-side) for shared screenshot
+    ox, oy = 0, 0
+    if roi is not None:
+        try:
+            rx, ry, rw, rh = int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])
+            screen_roi = screen_bgr[ry : ry + rh, rx : rx + rw]
+            ox, oy = rx, ry
+        except Exception:
+            screen_roi = screen_bgr
+    else:
+        screen_roi = screen_bgr
+
+    # Helper functions
+    def now_dirname():
+        return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    
+    def safe_name(s):
+        return re.sub(r'[^\w\-_.]', '_', str(s))[:50]
+    
+    def ensure_abs(p):
+        return pathlib.Path(p).expanduser().resolve()
+
+    # 1) Feature matching (SIFT) first
+    sift_debug = None
+    ok, H, inlier_mask = False, None, None
+    if feature_enabled:
+        try:
+            ok, H, inlier_mask = _find_icon_with_features_on_bgr(
+                tmpl_bgr,
+                screen_roi,
+                ratio_thresh=float(feature_ratio_thresh),
+                min_inliers=int(feature_min_inliers),
+            )
+            sift_debug = {
+                "ok": bool(ok),
+                "inliers": int((inlier_mask.sum() if inlier_mask is not None else 0)),
+                "ratio_thresh": float(feature_ratio_thresh),
+                "min_inliers": int(feature_min_inliers),
+            }
+        except Exception as e:
+            ok, H, inlier_mask = False, None, None
+            sift_debug = {"ok": False, "error": str(e)}
+    else:
+        sift_debug = {"ok": False, "disabled": True}
+    
+    annotated_path = None
+    if ok and H is not None:
+        th, tw = tmpl_bgr.shape[:2]
+        corners = np.float32([[0, 0], [tw, 0], [tw, th], [0, th]]).reshape(-1, 1, 2)
+        proj = cv2.perspectiveTransform(corners, H)
+        xs = proj[:, 0, 0]
+        ys = proj[:, 0, 1]
+        x1 = max(0, int(xs.min()))
+        y1 = max(0, int(ys.min()))
+        x2 = min(screen_roi.shape[1] - 1, int(xs.max()))
+        y2 = min(screen_roi.shape[0] - 1, int(ys.max()))
+        if x2 > x1 and y2 > y1:
+            w = max(1, x2 - x1)
+            h = max(1, y2 - y1)
+            cx = ox + x1 + w / 2.0
+            cy = oy + y1 + h / 2.0
+            match = {
+                "x": int(ox + x1),
+                "y": int(oy + y1),
+                "w": int(w),
+                "h": int(h),
+                "center_x": int(round(cx)),
+                "center_y": int(round(cy)),
+                "score": 1.0,
+                "scale": 1.0,
+            }
+            if debug_annotate:
+                try:
+                    out_root = ensure_abs(out_dir)
+                    ts = now_dirname()
+                    safe = safe_name(name or tmpl_path.stem or "find_image")
+                    box_dict = {"x": int(ox + x1), "y": int(oy + y1), "w": int(w), "h": int(h), "label": "sift"}
+                    ann_png = annotate_boxes(png, [box_dict])
+                    out_path = out_root / "find_image_debug" / f"{ts}_{safe}_sift.png"
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_bytes(ann_png)
+                    annotated_path = str(out_path)
+                except Exception as e:
+                    sift_debug["annotate_error"] = str(e)
+            return {
+                "ok": True,
+                "device_serial": device_serial,
+                "template_path": str(tmpl_path),
+                "count": 1,
+                "matches": [match],
+                "method_used": "sift_features",
+                "debug": {"sift": sift_debug},
+                "annotated_path": annotated_path,
+            }
+
+    # 2) Template matching fallback (shared screenshot)
+    try:
+        thr = float(threshold)
+    except Exception:
+        thr = 0.85
+    thr = max(0.0, min(1.0, thr))
+    
+    candidates, meta = _match_template_core(
+        screen_bgr=screen_bgr,
+        tmpl_bgr=tmpl_bgr,
+        threshold=thr,
+        grayscale=bool(grayscale),
+        roi=roi,
+        scales=scales,
+        method=method,
+        max_results=int(max_results),
+    )
+    result = {
+        "ok": True,
+        "device_serial": device_serial,
+        "template_path": str(tmpl_path),
+        **meta,
+        "count": len(candidates),
+        "matches": [c.to_dict() for c in candidates],
+        "method_used": "template",
+        "debug": {"sift": sift_debug},
+    }
+    if debug_annotate:
+        try:
+            out_root = ensure_abs(out_dir)
+            ts = now_dirname()
+            safe = safe_name(name or tmpl_path.stem or "find_image")
+            boxes = []
+            for c in candidates:
+                boxes.append({"x": int(c.x), "y": int(c.y), "w": int(c.w), "h": int(c.h), "label": f"{c.score:.3f}"})
+            if boxes:
+                ann_png = annotate_boxes(png, boxes)
+                out_path = out_root / "find_image_debug" / f"{ts}_{safe}.png"
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(ann_png)
+                annotated_path = str(out_path)
+        except Exception as e:
+            result["debug_annotate_error"] = str(e)
+    if annotated_path:
+        result["annotated_path"] = annotated_path
+    return result

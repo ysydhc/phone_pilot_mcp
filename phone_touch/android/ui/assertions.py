@@ -29,7 +29,7 @@ from phone_touch.android.ui.query import element_exists_impl, element_query_impl
 from phone_touch.android.adb.logcat import dump_logcat
 from phone_touch.core.storage import ensure_abs, iso_now, now_dirname, safe_name
 from phone_touch.android.adb.screenshot import save_screenshot_png
-from phone_touch.android.adb.screenshot_diff import assert_screenshot_match as _assert_screenshot_match_impl
+from phone_touch.extensions.diff.screenshot import assert_screenshot_match as _assert_screenshot_match_impl
 from phone_touch.android.ui.automator import dump_ui_xml, parse_uiautomator_nodes, find_nodes
 
 

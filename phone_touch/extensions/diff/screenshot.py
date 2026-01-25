@@ -6,6 +6,9 @@ Platform-agnostic: operates on bytes, no device dependencies.
 
 from __future__ import annotations
 
+import pathlib
+import datetime
+import re
 from typing import Optional
 
 import cv2
@@ -199,3 +202,188 @@ def compute_diff_image(
     
     diff_img = _compute_diff_image(baseline_masked, current_masked)
     return encode_bgr_to_png_bytes(diff_img)
+
+
+# -----------------------------------------------------------------------------
+# Device-dependent functions (require device_serial)
+# -----------------------------------------------------------------------------
+
+def _ensure_abs(p):
+    return pathlib.Path(p).expanduser().resolve()
+
+
+def _now_dirname():
+    return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def _safe_name(s):
+    return re.sub(r'[^\w\-_.]', '_', str(s))[:50]
+
+
+def compare_screenshots_impl(
+    baseline_path: str,
+    current_path: Optional[str] = None,
+    current_bytes: Optional[bytes] = None,
+    mask_regions: Optional[list[dict]] = None,
+    save_diff: bool = True,
+    out_dir: str = "./recordings",
+) -> dict:
+    """
+    Compare baseline and current screenshot files/bytes.
+    """
+    baseline_p = pathlib.Path(baseline_path).expanduser().resolve()
+    if not baseline_p.exists():
+        return {"ok": False, "error": "baseline_not_found", "path": str(baseline_p)}
+    
+    try:
+        baseline_bytes = baseline_p.read_bytes()
+    except Exception as e:
+        return {"ok": False, "error": "failed_to_read_baseline", "detail": str(e)}
+    
+    # Get current bytes
+    if current_bytes is None and current_path:
+        current_p = pathlib.Path(current_path).expanduser().resolve()
+        if not current_p.exists():
+            return {"ok": False, "error": "current_not_found", "path": str(current_p)}
+        try:
+            current_bytes = current_p.read_bytes()
+        except Exception as e:
+            return {"ok": False, "error": "failed_to_read_current", "detail": str(e)}
+    
+    if current_bytes is None:
+        return {"ok": False, "error": "no_current_image"}
+    
+    # Compare
+    result = compare_screenshots(
+        baseline_bytes,
+        current_bytes,
+        mask_regions=mask_regions,
+        return_diff_image=save_diff,
+    )
+    
+    if not result.get("ok"):
+        return result
+    
+    # Save diff if requested
+    diff_path = None
+    if save_diff and result.get("diff_image"):
+        try:
+            out_root = _ensure_abs(out_dir)
+            ts = _now_dirname()
+            diff_dir = out_root / "assertions"
+            diff_dir.mkdir(parents=True, exist_ok=True)
+            diff_path = str(diff_dir / f"{ts}_diff.png")
+            pathlib.Path(diff_path).write_bytes(result["diff_image"])
+            del result["diff_image"]  # Don't return bytes
+        except Exception as e:
+            result["diff_save_error"] = str(e)
+    
+    result["diff_path"] = diff_path
+    return result
+
+
+def assert_screenshot_match(
+    device_serial: str,
+    baseline_path: str,
+    similarity_threshold: float = 0.95,
+    mask_regions: Optional[list[dict]] = None,
+    name: Optional[str] = None,
+    save_evidence: bool = True,
+    out_dir: str = "./recordings",
+) -> dict:
+    """
+    Assert current screenshot matches baseline.
+    断言当前截图与基准匹配。
+    
+    Args / 参数:
+    - device_serial: Device serial / 设备序列号
+    - baseline_path: Path to baseline image / 基准图像路径
+    - similarity_threshold: Minimum similarity to pass (0.0 to 1.0) / 通过所需的最小相似度
+    - mask_regions: Regions to mask before comparison / 比较前要遮罩的区域
+    - name: Assertion name / 断言名称
+    - save_evidence: Save current screenshot and diff / 保存当前截图和差异图
+    - out_dir: Output directory / 输出目录
+    
+    Returns / 返回:
+    - ok: bool
+    - passed: bool - Whether similarity >= threshold / 相似度是否 >= 阈值
+    - assertion_type: str
+    - similarity: float - Computed similarity / 计算的相似度
+    - threshold: float - Required threshold / 所需阈值
+    - baseline_path: str
+    - current_path: str or None
+    - diff_path: str or None
+    """
+    if not device_serial:
+        return {"ok": False, "error": "device_serial_required", "passed": False}
+    if not baseline_path:
+        return {"ok": False, "error": "baseline_path_required", "passed": False}
+    
+    # Import here to avoid circular deps
+    from phone_touch.android.adb.screenshot import save_screenshot_png, take_screenshot_png_bytes
+    
+    out_root = _ensure_abs(out_dir)
+    
+    # Take current screenshot
+    current_path = None
+    current_bytes = None
+    if save_evidence:
+        ts = _now_dirname()
+        safe = _safe_name(name or "screenshot_match")
+        evidence_dir = out_root / "assertions"
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        current_path = str(evidence_dir / f"{ts}_{safe}_current.png")
+        try:
+            save_screenshot_png(device_serial, current_path)
+        except Exception as e:
+            return {
+                "ok": False,
+                "error": "screenshot_failed",
+                "detail": str(e),
+                "passed": False,
+            }
+    else:
+        try:
+            current_bytes = take_screenshot_png_bytes(device_serial)
+        except Exception as e:
+            return {
+                "ok": False,
+                "error": "screenshot_failed",
+                "detail": str(e),
+                "passed": False,
+            }
+    
+    # Compare screenshots
+    compare_result = compare_screenshots_impl(
+        baseline_path=baseline_path,
+        current_path=current_path,
+        current_bytes=current_bytes,
+        mask_regions=mask_regions,
+        save_diff=save_evidence,
+        out_dir=out_dir,
+    )
+    
+    if not compare_result.get("ok"):
+        return {
+            "ok": False,
+            "passed": False,
+            "assertion_type": "screenshot_match",
+            "error": compare_result.get("error"),
+            "detail": compare_result,
+        }
+    
+    similarity = compare_result.get("similarity", 0.0)
+    passed = similarity >= similarity_threshold
+    
+    return {
+        "ok": True,
+        "passed": passed,
+        "assertion_type": "screenshot_match",
+        "similarity": similarity,
+        "threshold": similarity_threshold,
+        "baseline_path": baseline_path,
+        "current_path": current_path,
+        "diff_path": compare_result.get("diff_path"),
+        "mask_regions": mask_regions or [],
+        "device_serial": device_serial,
+    }
