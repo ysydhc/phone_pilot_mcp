@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
-import phone_touch.mcp.server as mcp
+
 
 def main(argv: list[str] | None = None) -> int:
     """
@@ -20,7 +20,7 @@ def main(argv: list[str] | None = None) -> int:
     ns = p.parse_args(argv)
 
     # Import at runtime to avoid import-time side effects for tooling.
-
+    import phone_touch.mcp.server as mcp
     mcp.run_server(transport=ns.transport)
     return 0
 
