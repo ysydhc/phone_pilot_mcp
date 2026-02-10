@@ -1,2 +1,0 @@
-mcp_phone
-phone_touch

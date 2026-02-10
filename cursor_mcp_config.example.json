@@ -1,21 +1,19 @@
 {
   "mcpServers": {
-    "android_touch": {
-      "command": "/ABS/PATH/TO/uv",
+    "phone_pilot": {
+      "command": "uv",
       "args": [
         "run",
         "--project",
-        "/ABS/PATH/TO/phone_touch",
-        "/ABS/PATH/TO/phone_touch/mcp_android.py"
+        "<PROJECT_PATH>",
+        "mcp_phone.py"
       ],
-      "cwd": "/ABS/PATH/TO/phone_touch",
+      "cwd": "<PROJECT_PATH>",
       "env": {
-        "ADB_PATH": "/ABS/PATH/TO/Android/sdk/platform-tools/adb",
-        "ANDROID_ADB_PATH": "/ABS/PATH/TO/Android/sdk/platform-tools/adb",
+        "ADB_PATH": "<ANDROID_SDK>/platform-tools/adb",
+        "ANDROID_ADB_PATH": "<ANDROID_SDK>/platform-tools/adb",
         "PYTHONUNBUFFERED": "1"
       }
     }
   }
 }
-
-

@@ -1,0 +1,18 @@
+---
+description: Auto-fix errors encountered during execution
+alwaysApply: true
+---
+
+# 自动修复运行错误
+
+当运行脚本/命令出现因代码导致的错误或异常时：
+
+- 自动定位原因并修复代码；不要停在报错或等待用户确认
+- 修复后应重新运行相同命令进行验证
+- 若存在多个可行修复方案，选择最小改动且与当前方案一致的做法
+
+示例：
+
+```text
+运行 python workflow/ad_demo_splash.py 报错 -> 自动修复后再次运行验证
+```

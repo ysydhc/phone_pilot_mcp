@@ -1,3 +1,4 @@
+# 设备语言/locale 必须通过协议接口获取，不要直接使用 adb 命令。
 # Code Quality Reviewer Prompt Template
 
 Use this template when dispatching a code quality reviewer subagent.

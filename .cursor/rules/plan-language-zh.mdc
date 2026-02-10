@@ -1,0 +1,11 @@
+---
+description: Plans must be written in Chinese
+alwaysApply: true
+---
+
+# 计划语言规范
+
+- 任何通过 CreatePlan 生成的计划内容必须使用中文。
+- 计划标题、概述、步骤、注意事项与待办均使用中文。
+- 保持措辞简洁、结构清晰，避免混用英文小标题。
+

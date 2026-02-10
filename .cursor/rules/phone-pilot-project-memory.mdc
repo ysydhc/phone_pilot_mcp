@@ -1,0 +1,84 @@
+---
+alwaysApply: true
+---
+
+# phone_pilot 项目记忆
+
+## 项目定位
+
+phone_pilot 是一个**跨平台移动设备自动化框架**（Android + HarmonyOS），以 **MCP (Model Context Protocol) 服务器** 形式对外提供能力，主要面向 **AI Agent 生成自动化脚本** 的场景。
+
+### 核心用户画像
+- **非程序员**（产品经理、QA、运营）通过 AI Agent 生成 Python 脚本并审阅
+- 脚本需要 **高可读性**、**低理解成本**、**覆盖宽泛业务场景**
+
+### 设计原则
+1. **脚本简洁至上** — 生成的 Python 脚本应该像伪代码一样可读
+2. **框架吸收复杂度** — 重试、日志监控、滚动查找等通用模式沉淀到 `script_api.py`，脚本侧一行调用
+3. **逃生通道** — 极端场景提供 `raw_uia()` / `dump_ui()` 直接访问 UIAutomator，但这不应成为常态
+4. **控制台输出简洁** — 用户看到的是友好的步骤摘要，详细 adb 命令写入 console.log 供排查
+
+---
+
+## 架构关键路径
+
+### 核心 API 入口
+- `phone_pilot/script_api.py` — **脚本编写的唯一入口**，包含所有高层 API
+- `phone_pilot/core/ui/element.py` — UIElement 基类（含 `display_text`、`extract()`、`tap(wait=N)`）
+- `phone_pilot/core/ui/chain.py` — 链式操作
+
+### 日志与输出体系
+- `phone_pilot/android/adb/runner.py` — CommandRunner 是所有 adb 命令的统一出口
+  - `silent=True` 参数：内部系统命令不打印到控制台
+  - `_shorten_cmd()` 自动将 adb 全路径缩短为 `adb`
+  - 三级日志：`PHONE_PILOT_LOG_LEVEL` = quiet / normal(默认) / verbose
+  - `set_console_log_file()` 供 RunSession tee 所有输出到 console.log
+- `phone_pilot/harmony/hdc/runner.py` — HarmonyOS 版本，共享日志基础设施
+
+### 运行记录体系
+- `phone_pilot/core/run_store.py` — RunSession 管理单次运行产物
+  - 目录：`.recordings/runs/{script_name}_{git_hash}_{dirty}_{timestamp}/`
+  - 自动保存：script.py 副本、git_info.json、git_diff.patch、console.log
+  - 步骤级：steps.json（汇总）+ screenshots/ 目录
+  - logcat/ 和 recordings/ 子目录分别存放日志和录屏
+  - 配置：`PHONE_PILOT_RECORDINGS_DIR` 或 `ScriptContext(recordings_dir=...)`
+
+### 屏幕保活机制
+- `phone_pilot/android/ui/automator.py` 中的 `keep_screen_alive()`
+  - 读取 `settings get system screen_off_timeout` 缓存超时值
+  - 只在接近超时时发送 WAKEUP，替代每步都检查 dumpsys power
+
+### 依赖管理
+- 核心依赖：httpx、mcp[cli]、opencv-python-headless（必装）
+- 可选依赖：`[harmony]` = hmdriver2，`[vision]` = langdetect + deep-translator
+- 可选依赖使用 lazy import + 友好报错
+
+---
+
+## 简化 API 清单（script_api.py）
+
+| 函数 | 用途 |
+|------|------|
+| `find_text(ctx, "文本")` | 通过 UIAutomator 查找文本元素（默认 retry=3） |
+| `find_image(ctx, "path.png")` | 通过图像匹配查找元素（默认 retry=3） |
+| `scroll_to_find(ctx, "文本")` | 滚动直到找到目标文本（支持四方向+双向搜索） |
+| `ctx.start_logcat(name, tag=, level=)` | 开始后台 logcat 捕获 |
+| `ctx.stop_logcat(name)` | 停止 logcat 捕获并保存 |
+| `ctx.start_record(name)` | 开始录屏 |
+| `ctx.stop_record()` | 停止录屏并保存 |
+| `retry(fn, max_attempts=3)` | 通用重试，失败抛 RetryExhausted |
+| `run_script(main, ctx=ctx)` | 标准入口，自动处理异常+RunSession 收尾 |
+| `dump_ui(ctx)` / `raw_uia(ctx, ...)` | UIAutomator 逃生通道 |
+| `Box.bottom()` / `Box.top()` / ... | 屏幕区域快捷构造 |
+
+---
+
+## 常见修改注意事项
+
+1. **修改 CommandRunner.run()** 时需要同步修改 `harmony/hdc/runner.py`
+2. **新增 script_api 函数**后记得更新 `__all__` 列表
+3. **元素查找**：`find_text` 支持 `re:` 前缀做正则匹配
+4. **UIElement.extract()** 用正则从 display_text 提取值：`elem.extract(r"(\d+)/5回", int)`
+5. **运行产物**在 `.recordings/runs/` 下，按脚本名+git+时间戳隔离
+6. **控制台输出**已分级，内部命令全部 silent
+7. **环境变量**统一使用 `PHONE_PILOT_*` 前缀
