@@ -27,6 +27,12 @@ from phone_pilot.extensions.vision.grounding import (
     denormalize_box,
     parse_vlm_grounding_response,
 )
+from phone_pilot.extensions.vision.cache import (
+    VisionAnchorCache,
+    CachedAnchorHit,
+    get_vision_anchor_cache,
+    make_cache_key,
+)
 
 __all__ = [
     # Template matching
@@ -51,4 +57,9 @@ __all__ = [
     "GroundingResult",
     "denormalize_box",
     "parse_vlm_grounding_response",
+    # Vision Anchor Cache
+    "VisionAnchorCache",
+    "CachedAnchorHit",
+    "get_vision_anchor_cache",
+    "make_cache_key",
 ]

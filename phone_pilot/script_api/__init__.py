@@ -23,8 +23,12 @@ from .find import (
     find_text_list,
     find_image_list,
     find_vision,
+    find_vision_batch,
+    vision_scan,
     find_ime_element,
     get_ime_state,
+    get_window_stack,
+    perform_element_action,
 )
 
 # ---- 重新导出：操作 API ----
@@ -308,7 +312,11 @@ __all__ = [
     "release_device_lock",
     "renew_device_lock",
     "get_device_lock_status",
-    # IME perception & ROI grounding
+    # IME / Multi-window perception, ROI grounding & universal actions
     "get_ime_state",
+    "get_window_stack",
     "find_ime_element",
+    "find_vision_batch",
+    "vision_scan",
+    "perform_element_action",
 ]

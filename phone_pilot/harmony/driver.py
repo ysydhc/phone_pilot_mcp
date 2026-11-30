@@ -651,6 +651,10 @@ class HarmonyUIDriver:
             "source": "unsupported",
         }
 
+    def get_window_stack(self) -> list[dict]:
+        """Return window stack placeholder on HarmonyOS."""
+        return []
+
 
 # ---------------------------------------------------------------------------
 # HarmonyAppDriver

@@ -368,7 +368,7 @@ async def phone_get_page_state(
         except Exception:
             width, height = 0, 0
 
-        # 2.5 Get IME (soft keyboard) state (Android/iOS)
+        # 2.5 Get IME (soft keyboard) state and multi-window stack (Android/iOS)
         ime_state: dict = {
             "visible": False,
             "package": "",
@@ -377,6 +377,7 @@ async def phone_get_page_state(
             "height": 0,
             "source": "unavailable",
         }
+        window_stack: list[dict] = []
         try:
             ime_fn = getattr(getattr(driver, "ui", None), "get_ime_state", None)
             if callable(ime_fn):
@@ -390,6 +391,14 @@ async def phone_get_page_state(
                         "height": int(raw_ime.get("height") or 0),
                         "source": str(raw_ime.get("source") or "unknown"),
                     }
+        except Exception:
+            pass
+        try:
+            win_fn = getattr(getattr(driver, "ui", None), "get_window_stack", None)
+            if callable(win_fn):
+                raw_wins = win_fn()
+                if isinstance(raw_wins, list):
+                    window_stack = raw_wins
         except Exception:
             pass
 
@@ -443,6 +452,7 @@ async def phone_get_page_state(
             "activity": activity_info,
             "screen": {"width": width, "height": height},
             "ime": ime_state,
+            "windows": window_stack,
             "elements": elements,
             "element_count": len(elements),
             "scrollable_areas": scrollable_areas,
@@ -457,6 +467,7 @@ async def phone_get_page_state(
             projected["device_serial"] = serial
             projected["platform"] = plat
             projected["ime"] = ime_state
+            projected["windows"] = window_stack
             projected["screenshot_base64"] = screenshot_b64
             projected["screenshot_annotated_base64"] = annotated_b64
             return projected

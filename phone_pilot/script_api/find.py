@@ -536,9 +536,15 @@ def find_text(
 
 _IME_GROUNDING_CONTEXT_HINT = (
     "This image is a cropped view of the on-screen soft keyboard (IME), which may be "
-    "a third-party custom-rendered keyboard containing keys, toolbar icons, emoji/sticker "
-    "tabs, candidate bars, or embedded banners. Locate the exact target within this keyboard area."
+    "a third-party custom-rendered keyboard (English, Chinese, or Japanese 12-key flick) "
+    "containing keys, toolbar icons, emoji/sticker tabs, candidate bars, or embedded banners. "
+    "Locate the exact target within this keyboard area."
 )
+_WINDOW_CONTEXT_HINTS = {
+    "ime": _IME_GROUNDING_CONTEXT_HINT,
+    "dialog": "This image is a cropped view of a foreground dialog/alert/popup window.",
+    "overlay": "This image is a cropped view of a floating overlay or Picture-in-Picture window.",
+}
 
 
 def get_ime_state(ctx: ScriptContext) -> dict:
@@ -565,6 +571,38 @@ def get_ime_state(ctx: ScriptContext) -> dict:
     }
 
 
+def get_window_stack(ctx: ScriptContext) -> list[dict]:
+    """获取当前所有可见可交互窗口拓扑列表（按 Z-order 从顶到底：ime / overlay / dialog / application）。
+    Get visible interactive window stack in Z-order (top to bottom) across platforms.
+    """
+    ui_driver = getattr(ctx.driver, "ui", None)
+    fn = getattr(ui_driver, "get_window_stack", None)
+    if callable(fn):
+        try:
+            res = fn()
+            if isinstance(res, list):
+                return res
+        except Exception as e:
+            ctx._observe("get_window_stack", f"窗口栈检测异常: {e}", status="warn")
+    return []
+
+
+def _resolve_cache_scope(ctx: ScriptContext, ime_state: Optional[dict]) -> str:
+    """Build a scope string (platform + active app/IME package) to avoid cross-app cache collisions."""
+    plat = str(getattr(ctx.driver, "platform", "") or "")
+    pkg = ""
+    if isinstance(ime_state, dict) and ime_state.get("visible") and ime_state.get("package"):
+        pkg = f"ime:{ime_state.get('package')}"
+    else:
+        try:
+            act = ctx.driver.ui.get_current_activity()
+            if isinstance(act, dict):
+                pkg = str(act.get("package") or "")
+        except Exception:
+            pkg = ""
+    return f"{plat}:{pkg}"
+
+
 def _parse_roi_spec(
     ctx: ScriptContext,
     roi: Optional[Any],
@@ -572,7 +610,7 @@ def _parse_roi_spec(
     *,
     fallback_bottom_ratio: float = 0.45,
 ) -> tuple[Optional[tuple[int, int, int, int]], str, Optional[dict]]:
-    """Resolve ROI spec ('ime' | 'auto' | 'full' | 'x1,y1,x2,y2' | (x1,y1,x2,y2)) to pixel bounds."""
+    """Resolve ROI spec ('ime'|'dialog'|'overlay'|'top'|'auto'|'full'|'x1,y1,x2,y2'|(x1,y1,x2,y2))."""
     if roi is None:
         return None, "", None
 
@@ -593,6 +631,30 @@ def _parse_roi_spec(
                     y1 = int(round(sh * (1.0 - ratio)))
                     return (0, y1, sw, sh), _IME_GROUNDING_CONTEXT_HINT, ime
             return None, "", ime
+        if spec in ("dialog", "overlay", "top"):
+            wins = get_window_stack(ctx)
+            chosen = None
+            if spec == "top":
+                # Pick topmost non-application window if present, else topmost window
+                for w in wins:
+                    if w.get("type") in ("ime", "overlay", "dialog") and w.get("bounds"):
+                        chosen = w
+                        break
+                if chosen is None and wins:
+                    chosen = wins[0]
+            else:
+                for w in wins:
+                    if w.get("type") == spec and w.get("bounds"):
+                        chosen = w
+                        break
+            if chosen and isinstance(chosen.get("bounds"), (list, tuple)) and len(chosen["bounds"]) == 4:
+                wtype = str(chosen.get("type") or "")
+                return (
+                    tuple(int(v) for v in chosen["bounds"]),
+                    _WINDOW_CONTEXT_HINTS.get(wtype, ""),
+                    None,
+                )
+            return None, "", None
         # Custom "x1,y1,x2,y2"
         parts = [p.strip() for p in spec.split(",")]
         if len(parts) == 4:
@@ -611,6 +673,75 @@ def _parse_roi_spec(
     return None, "", None
 
 
+def perform_element_action(
+    ctx: ScriptContext,
+    center: tuple[int, int] | Sequence[int],
+    *,
+    action: str = "tap",
+    bounds: Optional[Sequence[int]] = None,
+    flick_distance_px: int = 0,
+    duration_ms: int = 0,
+) -> dict[str, Any]:
+    """Execute a universal action on a located element: tap, long_press, or flick_{up|down|left|right}.
+
+    Supports Japanese 12-key flick input (e.g. flick_left on 'あ' -> 'い', flick_up -> 'う')
+    as well as general directional swipe gestures on any UI control.
+    """
+    act = (action or "tap").strip().lower()
+    cx, cy = int(center[0]), int(center[1])
+
+    if act == "tap":
+        res = ctx.driver.input.tap(cx, cy)
+        return {"ok": True, "action": "tap", "center": [cx, cy], "detail": res}
+
+    if act == "long_press":
+        dur = int(duration_ms) if duration_ms > 0 else 600
+        res = ctx.driver.input.long_press(cx, cy, duration_ms=dur)
+        return {"ok": True, "action": "long_press", "center": [cx, cy], "duration_ms": dur, "detail": res}
+
+    if act in ("flick_up", "flick_down", "flick_left", "flick_right"):
+        if flick_distance_px > 0:
+            dist = int(flick_distance_px)
+        elif bounds and len(bounds) == 4:
+            bw = abs(int(bounds[2]) - int(bounds[0]))
+            bh = abs(int(bounds[3]) - int(bounds[1]))
+            dist = max(90, int(round(max(bw, bh) * 1.15)))
+        else:
+            dist = 140
+
+        dx, dy = 0, 0
+        if act == "flick_up":
+            dy = -dist
+        elif act == "flick_down":
+            dy = dist
+        elif act == "flick_left":
+            dx = -dist
+        elif act == "flick_right":
+            dx = dist
+
+        try:
+            sw, sh = ctx.driver.screen.get_screen_size()
+        except Exception:
+            sw, sh = 0, 0
+        tx = cx + dx
+        ty = cy + dy
+        if sw > 0 and sh > 0:
+            tx = max(1, min(sw - 1, tx))
+            ty = max(1, min(sh - 1, ty))
+        dur = int(duration_ms) if duration_ms > 0 else 140
+        res = ctx.driver.input.swipe(cx, cy, tx, ty, duration_ms=dur)
+        return {
+            "ok": True,
+            "action": act,
+            "from": [cx, cy],
+            "to": [tx, ty],
+            "duration_ms": dur,
+            "detail": res,
+        }
+
+    return {"ok": False, "error": f"unsupported_action: {act}"}
+
+
 def find_vision(
     ctx: ScriptContext,
     target_prompt: str,
@@ -619,29 +750,16 @@ def find_vision(
     roi_padding: int = 0,
     context_hint: str = "",
     fallback_bottom_ratio: float = 0.45,
+    use_cache: bool = True,
+    cache: Optional[Any] = None,
     client: Optional[Any] = None,
     _silent_fail: bool = False,
 ) -> Optional[UIElement]:
-    """通过多模态视觉大模型定位屏幕上的元素（黑盒/WebView/游戏/第三方输入法通用兜底）。
-    Find element on screen via VLM multimodal vision grounding (supports full-screen and ROI crop).
+    """通过多模态视觉大模型定位屏幕上的元素（支持持久化视觉锚点缓存与多窗口 ROI 裁剪）。
+    Find element on screen via VLM multimodal vision grounding (with anchor cache & multi-window ROI).
 
     若未配置 API Key，将安全跳过并返回 None，不抛出异常。
     If API is not configured, gracefully skips and returns None without raising errors.
-
-    Parameters / 参数:
-        ctx: 脚本执行上下文 / Script execution context
-        target_prompt: 目标视觉语义描述 / Target visual semantic description
-        roi: 可选感兴趣区域：None/"full"（全屏）、"ime"（输入法键盘区域）、"auto"（IME弹起时自动裁剪IME区域）、
-             或 [x1,y1,x2,y2] / "x1,y1,x2,y2" / Optional ROI spec
-        roi_padding: ROI 裁剪外扩像素 / Extra padding pixels around ROI
-        context_hint: 额外上下文提示词 / Optional context hint for VLM prompt
-        fallback_bottom_ratio: roi="ime" 且系统未上报键盘边界时的屏幕底部兜底比例 / Bottom screen fallback ratio
-        client: 可选自定义 VisionGroundingClient / Optional custom client
-        _silent_fail: 是否静默失败 / Suppress failure observation log
-
-    Returns / 返回值:
-        UIElement: 找到的元素 / Found element
-        None: 未找到或 API 未配置 / None if not found or API unconfigured
     """
     from phone_pilot.extensions.vision.grounding import VisionGroundingClient
 
@@ -670,6 +788,52 @@ def find_vision(
     )
     eff_hint = context_hint or auto_hint
 
+    # Fast path: check persistent visual anchor cache with local pixel similarity verification
+    anchor_cache = None
+    cache_scope = ""
+    if use_cache:
+        try:
+            from phone_pilot.extensions.vision.cache import get_vision_anchor_cache
+
+            anchor_cache = cache if cache is not None else get_vision_anchor_cache()
+            cache_scope = _resolve_cache_scope(ctx, ime_state)
+            hit = anchor_cache.lookup(
+                screenshot_bytes,
+                prompt=target_prompt,
+                screen_size=screen_size,
+                roi=resolved_roi,
+                scope=cache_scope,
+            )
+            if hit is not None:
+                x1, y1, x2, y2 = hit.bounds
+                box_dict = {"x": x1, "y": y1, "w": max(1, x2 - x1), "h": max(1, y2 - y1)}
+                meta: dict[str, Any] = {
+                    "cache_hit": True,
+                    "cache_similarity": hit.similarity,
+                }
+                if hit.roi is not None:
+                    meta["roi"] = list(hit.roi)
+                if ime_state is not None:
+                    meta["ime"] = ime_state
+                elem = _ui_element_from_box(
+                    ctx,
+                    box_dict,
+                    kind="vision",
+                    query=target_prompt,
+                    method="vision_cache",
+                    text=hit.label or target_prompt,
+                    locator={"type": "vision", "target_prompt": target_prompt, "cache_hit": True},
+                    meta=meta,
+                )
+                ctx._observe(
+                    "find_vision",
+                    f"视觉缓存命中 '{target_prompt}' (sim={hit.similarity}): {hit.bounds}",
+                    element=elem,
+                )
+                return elem
+        except Exception:
+            anchor_cache = None
+
     if resolved_roi is not None:
         result = grounding_client.ground(
             screenshot_bytes,
@@ -687,6 +851,21 @@ def find_vision(
             ctx._observe("find_vision", f"'{target_prompt}' 未定位到 ({result.reason})", status="fail")
         return None
 
+    # Store verified VLM hit into persistent visual anchor cache
+    if anchor_cache is not None:
+        try:
+            anchor_cache.store(
+                screenshot_bytes,
+                prompt=target_prompt,
+                screen_size=screen_size,
+                bounds=result.bounds,
+                label=result.label or target_prompt,
+                roi=result.roi,
+                scope=cache_scope,
+            )
+        except Exception:
+            pass
+
     x1, y1, x2, y2 = result.bounds
     box_dict = {"x": x1, "y": y1, "w": max(1, x2 - x1), "h": max(1, y2 - y1)}
     locator: dict[str, Any] = {
@@ -698,10 +877,11 @@ def find_vision(
     if result.roi is not None:
         locator["roi"] = list(result.roi)
 
-    meta: dict[str, Any] = {
+    meta = {
         "normalized_box": result.normalized_box,
         "confidence": result.confidence,
         "grounding_reason": result.reason,
+        "cache_hit": False,
     }
     if result.roi is not None:
         meta["roi"] = list(result.roi)
@@ -723,6 +903,124 @@ def find_vision(
     return elem
 
 
+def find_vision_batch(
+    ctx: ScriptContext,
+    target_prompts: Sequence[str],
+    *,
+    roi: Optional[Any] = "auto",
+    roi_padding: int = 0,
+    context_hint: str = "",
+    client: Optional[Any] = None,
+) -> dict[str, Optional[UIElement]]:
+    """一次 VLM 调用批量定位多个界面元素。
+    Locate multiple UI elements in a single VLM call (with optional ROI).
+    """
+    from phone_pilot.extensions.vision.grounding import VisionGroundingClient
+
+    grounding_client = client or VisionGroundingClient()
+    if not grounding_client.is_available():
+        return {p: None for p in target_prompts}
+
+    if hasattr(ctx.driver.screen, "screenshot_bytes"):
+        screenshot_bytes = ctx.driver.screen.screenshot_bytes()
+    else:
+        screenshot_bytes = ctx.driver.screen.screenshot()
+    screen_size = ctx.driver.screen.get_screen_size()
+
+    resolved_roi, auto_hint, _ = _parse_roi_spec(ctx, roi, screen_size)
+    raw = grounding_client.ground_batch(
+        screenshot_bytes,
+        target_prompts,
+        screen_size,
+        roi=resolved_roi,
+        roi_padding=roi_padding,
+        context_hint=context_hint or auto_hint,
+    )
+    out: dict[str, Optional[UIElement]] = {}
+    for p, res in raw.items():
+        if not res.ok or not res.bounds:
+            out[p] = None
+            continue
+        x1, y1, x2, y2 = res.bounds
+        out[p] = _ui_element_from_box(
+            ctx,
+            {"x": x1, "y": y1, "w": max(1, x2 - x1), "h": max(1, y2 - y1)},
+            kind="vision",
+            query=p,
+            method="vlm_batch_grounding",
+            text=res.label or p,
+            locator={"type": "vision", "target_prompt": p},
+            meta={"confidence": res.confidence, "roi": list(res.roi) if res.roi else None},
+        )
+    return out
+
+
+def vision_scan(
+    ctx: ScriptContext,
+    *,
+    roi: Optional[Any] = "auto",
+    roi_padding: int = 0,
+    max_elements: int = 30,
+    context_hint: str = "",
+    warm_cache: bool = True,
+    cache: Optional[Any] = None,
+    client: Optional[Any] = None,
+) -> dict[str, Any]:
+    """一次 VLM 调用扫描当前整页或指定窗口 ROI 内的所有可交互元素并编号返回，默认自动预热视觉锚点缓存。
+    Enumerate all interactive elements inside the full screen or a target window ROI in one VLM call,
+    and optionally warm VisionAnchorCache with all discovered elements for instant subsequent taps/flicks.
+    """
+    from phone_pilot.extensions.vision.grounding import VisionGroundingClient
+
+    grounding_client = client or VisionGroundingClient()
+    if not grounding_client.is_available():
+        return {"ok": False, "error": "vision_api_not_configured", "elements": []}
+
+    if hasattr(ctx.driver.screen, "screenshot_bytes"):
+        screenshot_bytes = ctx.driver.screen.screenshot_bytes()
+    else:
+        screenshot_bytes = ctx.driver.screen.screenshot()
+    screen_size = ctx.driver.screen.get_screen_size()
+
+    resolved_roi, auto_hint, ime_state = _parse_roi_spec(ctx, roi, screen_size)
+    result = grounding_client.scan_elements(
+        screenshot_bytes,
+        screen_size,
+        roi=resolved_roi,
+        roi_padding=roi_padding,
+        max_elements=max_elements,
+        context_hint=context_hint or auto_hint,
+    )
+
+    if warm_cache and result.get("ok") and result.get("elements"):
+        try:
+            from phone_pilot.extensions.vision.cache import get_vision_anchor_cache
+
+            anchor_cache = cache if cache is not None else get_vision_anchor_cache()
+            scope = _resolve_cache_scope(ctx, ime_state)
+            warmed = 0
+            for elem in result["elements"]:
+                lbl = str(elem.get("label") or "").strip()
+                b = elem.get("bounds")
+                if not lbl or not isinstance(b, (list, tuple)) or len(b) != 4:
+                    continue
+                if anchor_cache.store(
+                    screenshot_bytes,
+                    prompt=lbl,
+                    screen_size=screen_size,
+                    bounds=tuple(int(v) for v in b),
+                    label=lbl,
+                    roi=resolved_roi,
+                    scope=scope,
+                ):
+                    warmed += 1
+            result["cache_warmed"] = warmed
+        except Exception:
+            pass
+
+    return result
+
+
 def find_ime_element(
     ctx: ScriptContext,
     target_prompt: str,
@@ -730,9 +1028,11 @@ def find_ime_element(
     client: Optional[Any] = None,
     fallback_bottom_ratio: float = 0.45,
     roi_padding: int = 0,
+    use_cache: bool = True,
+    cache: Optional[Any] = None,
     _silent_fail: bool = False,
 ) -> Optional[UIElement]:
-    """在第三方输入法/软键盘区域内定位元素（默认：IME 感知 + ROI 视觉定位）。
+    """在第三方输入法/软键盘区域内定位元素（默认：IME 感知 + ROI 视觉定位 + 锚点缓存）。
     Locate an element inside the on-screen soft keyboard / third-party IME using
     IME bounds detection + cropped ROI VLM grounding (works on both Android and iOS).
     """
@@ -742,6 +1042,8 @@ def find_ime_element(
         roi="ime",
         roi_padding=roi_padding,
         fallback_bottom_ratio=fallback_bottom_ratio,
+        use_cache=use_cache,
+        cache=cache,
         client=client,
         _silent_fail=_silent_fail,
     )

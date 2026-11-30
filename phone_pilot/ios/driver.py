@@ -519,6 +519,18 @@ class iOSUIDriver:
             screen_size=screen_size,
         )
 
+    def get_window_stack(self) -> list[dict]:
+        """Get visible interactive iOS windows (ime / dialog / application) in Z-order."""
+        try:
+            screen_size = self.get_screen_size()
+        except Exception:
+            screen_size = None
+        return automator.extract_window_stack(
+            self._source(),
+            scale=self._get_scale(),
+            screen_size=screen_size,
+        )
+
 
 # ---------------------------------------------------------------------------
 # iOSAppDriver  (5 entries — AppDriver protocol)

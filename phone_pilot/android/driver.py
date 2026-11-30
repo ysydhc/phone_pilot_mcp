@@ -548,6 +548,16 @@ class AndroidUIDriver:
             key, lambda: _get_ime_state(self._device_serial)
         )
 
+    def get_window_stack(self) -> list[dict]:
+        """Get visible interactive Android windows in Z-order (ime / overlay / dialog / application)."""
+        from phone_pilot.core import ui_snapshot_cache
+        from phone_pilot.android.device.utils import get_window_stack as _get_window_stack
+
+        key = ("android", self._device_serial, "window_stack")
+        return ui_snapshot_cache.get_or_compute(
+            key, lambda: _get_window_stack(self._device_serial)
+        )
+
 
 class AndroidAppDriver:
     """Android implementation of AppDriver using ADB."""
