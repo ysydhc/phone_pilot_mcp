@@ -368,6 +368,31 @@ async def phone_get_page_state(
         except Exception:
             width, height = 0, 0
 
+        # 2.5 Get IME (soft keyboard) state (Android/iOS)
+        ime_state: dict = {
+            "visible": False,
+            "package": "",
+            "service": "",
+            "bounds": None,
+            "height": 0,
+            "source": "unavailable",
+        }
+        try:
+            ime_fn = getattr(getattr(driver, "ui", None), "get_ime_state", None)
+            if callable(ime_fn):
+                raw_ime = ime_fn()
+                if isinstance(raw_ime, dict):
+                    ime_state = {
+                        "visible": bool(raw_ime.get("visible", False)),
+                        "package": str(raw_ime.get("package") or ""),
+                        "service": str(raw_ime.get("service") or ""),
+                        "bounds": raw_ime.get("bounds"),
+                        "height": int(raw_ime.get("height") or 0),
+                        "source": str(raw_ime.get("source") or "unknown"),
+                    }
+        except Exception:
+            pass
+
         # 3. Collect elements via shared helper and cache for 30s
         elements, scrollable_areas, all_texts = _collect_page_elements(
             driver, include_invisible=include_invisible
@@ -417,6 +442,7 @@ async def phone_get_page_state(
             "platform": plat,
             "activity": activity_info,
             "screen": {"width": width, "height": height},
+            "ime": ime_state,
             "elements": elements,
             "element_count": len(elements),
             "scrollable_areas": scrollable_areas,
@@ -430,6 +456,7 @@ async def phone_get_page_state(
             projected = project_page_state(result, focus=focus, compact=True)
             projected["device_serial"] = serial
             projected["platform"] = plat
+            projected["ime"] = ime_state
             projected["screenshot_base64"] = screenshot_b64
             projected["screenshot_annotated_base64"] = annotated_b64
             return projected

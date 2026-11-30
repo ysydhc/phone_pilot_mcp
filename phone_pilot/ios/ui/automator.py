@@ -14,7 +14,7 @@ WDA term → universal term:
 from __future__ import annotations
 
 import json
-from typing import Union
+from typing import Optional, Union
 
 from phone_pilot.core.ui_node import UINode
 
@@ -252,6 +252,77 @@ def selector_to_wda_predicate(selector: dict) -> str:
     return " AND ".join(clauses)
 
 
+def extract_keyboard_state(
+    source: Union[str, dict],
+    scale: float = 1.0,
+    screen_size: Optional[tuple[int, int]] = None,
+) -> dict:
+    """Extract iOS soft keyboard (including third-party Keyboard Extensions) bounds from WDA source.
+
+    Returns a unified IME state dict:
+        {"ok": True, "visible": bool, "package": str, "service": str,
+         "bounds": [x1, y1, x2, y2] | None, "height": int, "source": str}
+    """
+    root = _as_dict(source)
+    found_keyboard = False
+    best_bounds: Optional[list[int]] = None
+    best_area = 0
+
+    def _walk(node: dict) -> None:
+        nonlocal found_keyboard, best_bounds, best_area
+        if not isinstance(node, dict):
+            return
+        node_type = _strip_xcui_prefix(str(node.get("type") or ""))
+        if node_type == "Keyboard":
+            # Respect explicit isVisible=False when present
+            if node.get("isVisible") is False or str(node.get("isVisible")).lower() == "false":
+                return
+            found_keyboard = True
+            raw_rect = node.get("rect", {}) or {}
+            rect = _scale_rect(raw_rect, scale) if scale != 1.0 else raw_rect
+            x = int(rect.get("x", 0))
+            y = int(rect.get("y", 0))
+            w = int(rect.get("width", 0))
+            h = int(rect.get("height", 0))
+            if w > 0 and h > 0:
+                area = w * h
+                if area > best_area:
+                    best_area = area
+                    best_bounds = [x, y, x + w, y + h]
+        for child in node.get("children", []) or []:
+            _walk(child)
+
+    _walk(root)
+
+    if not found_keyboard:
+        return {
+            "ok": True,
+            "visible": False,
+            "package": "",
+            "service": "",
+            "bounds": None,
+            "height": 0,
+            "source": "wda",
+        }
+
+    src_tag = "wda"
+    if best_bounds is None and screen_size and screen_size[0] > 0 and screen_size[1] > 0:
+        sw, sh = int(screen_size[0]), int(screen_size[1])
+        best_bounds = [0, int(round(sh * 0.58)), sw, sh]
+        src_tag = "wda_heuristic"
+
+    height = int(best_bounds[3] - best_bounds[1]) if best_bounds else 0
+    return {
+        "ok": True,
+        "visible": True,
+        "package": "",
+        "service": "",
+        "bounds": best_bounds,
+        "height": height,
+        "source": src_tag,
+    }
+
+
 __all__ = [
     "parse_wda_source",
     "wda_node_to_universal",
@@ -260,4 +331,5 @@ __all__ = [
     "match_selector",
     "find_in_source",
     "selector_to_wda_predicate",
+    "extract_keyboard_state",
 ]

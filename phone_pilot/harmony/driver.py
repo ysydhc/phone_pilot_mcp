@@ -639,6 +639,18 @@ class HarmonyUIDriver:
 
             return get_current_focus(self._serial)
 
+    def get_ime_state(self) -> dict:
+        """Return IME state placeholder on HarmonyOS (not yet implemented)."""
+        return {
+            "ok": True,
+            "visible": False,
+            "package": "",
+            "service": "",
+            "bounds": None,
+            "height": 0,
+            "source": "unsupported",
+        }
+
 
 # ---------------------------------------------------------------------------
 # HarmonyAppDriver

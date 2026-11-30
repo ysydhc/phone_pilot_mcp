@@ -17,7 +17,15 @@ from .context import ScriptContext, RetryExhausted, BusinessStepContext
 from phone_pilot.core.business_report import load_business_report
 
 # ---- 重新导出：查找 API ----
-from .find import find_text, find_image, find_text_list, find_image_list, find_vision
+from .find import (
+    find_text,
+    find_image,
+    find_text_list,
+    find_image_list,
+    find_vision,
+    find_ime_element,
+    get_ime_state,
+)
 
 # ---- 重新导出：操作 API ----
 from .actions import (
@@ -300,4 +308,7 @@ __all__ = [
     "release_device_lock",
     "renew_device_lock",
     "get_device_lock_status",
+    # IME perception & ROI grounding
+    "get_ime_state",
+    "find_ime_element",
 ]

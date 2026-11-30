@@ -538,6 +538,16 @@ class AndroidUIDriver:
         """Get current foreground activity info."""
         return get_current_focus(self._device_serial)
 
+    def get_ime_state(self) -> dict:
+        """Get current Android IME (soft keyboard) visibility, package, and bounds."""
+        from phone_pilot.core import ui_snapshot_cache
+        from phone_pilot.android.device.utils import get_ime_state as _get_ime_state
+
+        key = ("android", self._device_serial, "ime_state")
+        return ui_snapshot_cache.get_or_compute(
+            key, lambda: _get_ime_state(self._device_serial)
+        )
+
 
 class AndroidAppDriver:
     """Android implementation of AppDriver using ADB."""

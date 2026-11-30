@@ -507,6 +507,18 @@ class iOSUIDriver:
             return result
         return _err("get_current_activity_failed", detail=str(result))
 
+    def get_ime_state(self) -> dict:
+        """Get iOS soft keyboard visibility and physical pixel bounds from WDA source."""
+        try:
+            screen_size = self.get_screen_size()
+        except Exception:
+            screen_size = None
+        return automator.extract_keyboard_state(
+            self._source(),
+            scale=self._get_scale(),
+            screen_size=screen_size,
+        )
+
 
 # ---------------------------------------------------------------------------
 # iOSAppDriver  (5 entries — AppDriver protocol)
