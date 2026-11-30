@@ -30,7 +30,7 @@ Usage:
     # Start: phone-pilot-mcp
 """
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 
 # Convenience imports
 from phone_pilot.core import (
