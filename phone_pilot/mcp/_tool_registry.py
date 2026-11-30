@@ -77,6 +77,7 @@ EXTENDED_CATEGORIES: dict[str, list[str]] = {
         "phone_find_image",
         "phone_ocr_find",
         "phone_vision_find",
+        "phone_ime_find",
         "phone_scroll_to_find",
         "phone_wait_for_element",
         "phone_dismiss_popup",

@@ -3861,3 +3861,187 @@ def get_device_model_and_version(device_serial: Optional[str]) -> tuple[str, str
     model = _getprop(device_serial, "ro.product.model") or ""
     version = _getprop(device_serial, "ro.build.version.release") or ""
     return (model, version)
+
+
+_IME_CUR_METHOD_RE = re.compile(
+    r"\bm(?:CurMethodId|Id)=([A-Za-z0-9_.-]+/[A-Za-z0-9_.$-]+)"
+)
+_IME_SHOWN_RE = re.compile(r"\bmInputShown=(true|false)\b", re.IGNORECASE)
+_IME_WIN_HEADER_RE = re.compile(r"Window\{[^\n]*\bInputMethod\b[^\n]*\}")
+_IME_TOUCHABLE_REGION_RE = re.compile(r"touchable\s+region=SkRegion\(([^\n]+)\)")
+_IME_SKREGION_RECT_RE = re.compile(r"\((-?\d+),(-?\d+),(-?\d+),(-?\d+)\)")
+_IME_GIVEN_INSETS_PATTERNS = (
+    re.compile(r"\bmGivenVisibleInsets=\[(\d+),(\d+)\]\[(\d+),(\d+)\]"),
+    re.compile(r"\bmGivenContentInsets=\[(\d+),(\d+)\]\[(\d+),(\d+)\]"),
+)
+_IME_FRAME_PATTERNS = (
+    re.compile(
+        r"\b(?:mFrame|frame)=\[(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\]\[(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\]"
+    ),
+    re.compile(
+        r"\bmShownFrame=\[(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\]\[(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\]"
+    ),
+)
+
+
+def _extract_input_method_window_block(window_dump: str) -> str:
+    """Extract the `Window{... InputMethod}` section from `dumpsys window windows`."""
+    if not window_dump:
+        return ""
+    m = _IME_WIN_HEADER_RE.search(window_dump)
+    if not m:
+        return ""
+    start = m.start()
+    next_win = re.search(r"\n\s*Window\s+#\d+\s+Window\{", window_dump[m.end() :])
+    if next_win:
+        return window_dump[start : m.end() + next_win.start()]
+    return window_dump[start : start + 4000]
+
+
+def _parse_ime_state_from_dumpsys(
+    ime_dump: str,
+    window_dump: str = "",
+    screen_size: Optional[tuple[int, int]] = None,
+) -> dict:
+    """Parse Android IME visibility, active service/package, and bounds from dumpsys text."""
+    ime_text = ime_dump or ""
+    win_text = window_dump or ""
+
+    service = ""
+    m_cur = _IME_CUR_METHOD_RE.search(ime_text)
+    if m_cur:
+        service = m_cur.group(1).strip()
+    package = service.split("/", 1)[0] if "/" in service else service
+
+    visible: Optional[bool] = None
+    m_shown = _IME_SHOWN_RE.search(ime_text)
+    if m_shown:
+        visible = m_shown.group(1).lower() == "true"
+
+    bounds: Optional[list[int]] = None
+    source = "dumpsys"
+    win_block = _extract_input_method_window_block(win_text)
+    if win_block:
+        has_surface = bool(
+            re.search(r"\bmHasSurface=true\b", win_block, re.IGNORECASE)
+        )
+        on_screen = bool(
+            re.search(r"\bisOnScreen=true\b", win_block, re.IGNORECASE)
+            or re.search(r"\bisVisible=true\b", win_block, re.IGNORECASE)
+        )
+        if visible is None and (has_surface and on_screen):
+            visible = True
+
+        # Priority 1: touchable region=SkRegion((x1,y1,x2,y2)...) — exact interactive IME rect on Android 11+
+        m_tr = _IME_TOUCHABLE_REGION_RE.search(win_block)
+        if m_tr:
+            rects = _IME_SKREGION_RECT_RE.findall(m_tr.group(1))
+            valid_rects = [
+                (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+                for r in rects
+                if int(r[2]) > int(r[0]) and int(r[3]) > int(r[1])
+            ]
+            if valid_rects:
+                bounds = [
+                    min(r[0] for r in valid_rects),
+                    min(r[1] for r in valid_rects),
+                    max(r[2] for r in valid_rects),
+                    max(r[3] for r in valid_rects),
+                ]
+
+        # Priority 2/3: frame/mFrame/mShownFrame minus mGivenVisibleInsets/mGivenContentInsets
+        if bounds is None:
+            for pat in _IME_FRAME_PATTERNS:
+                m_f = pat.search(win_block)
+                if m_f:
+                    x1 = int(round(float(m_f.group(1))))
+                    y1 = int(round(float(m_f.group(2))))
+                    x2 = int(round(float(m_f.group(3))))
+                    y2 = int(round(float(m_f.group(4))))
+                    for ipat in _IME_GIVEN_INSETS_PATTERNS:
+                        m_in = ipat.search(win_block)
+                        if m_in:
+                            il, it, ir, ib = (int(m_in.group(i)) for i in range(1, 5))
+                            if any((il, it, ir, ib)):
+                                nx1, ny1, nx2, ny2 = x1 + il, y1 + it, x2 - ir, y2 - ib
+                                if nx2 > nx1 and ny2 > ny1:
+                                    x1, y1, x2, y2 = nx1, ny1, nx2, ny2
+                                break
+                    if x2 > x1 and y2 > y1:
+                        bounds = [x1, y1, x2, y2]
+                        break
+
+    is_visible = bool(visible)
+    if not is_visible:
+        bounds = None
+    elif bounds is None and screen_size and screen_size[0] > 0 and screen_size[1] > 0:
+        sw, sh = int(screen_size[0]), int(screen_size[1])
+        bounds = [0, int(round(sh * 0.58)), sw, sh]
+        source = "fallback_heuristic"
+
+    height = int(bounds[3] - bounds[1]) if bounds else 0
+    return {
+        "ok": True,
+        "visible": is_visible,
+        "package": package,
+        "service": service,
+        "bounds": bounds,
+        "height": height,
+        "source": source,
+    }
+
+
+def get_ime_state(device_serial: Optional[str]) -> dict:
+    """Detect Android IME (soft keyboard) visibility, active package, and screen bounds.
+
+    Uses `dumpsys input_method` and `dumpsys window windows` without requiring any
+    device-side APK or AccessibilityService. Works for both system and third-party IMEs.
+    """
+    if not device_serial:
+        return {
+            "ok": False,
+            "error": "device_serial is required",
+            "visible": False,
+            "package": "",
+            "service": "",
+            "bounds": None,
+            "height": 0,
+            "source": "error",
+        }
+
+    proc_ime = CommandRunner.run(
+        adb_prefix(device_serial) + ["shell", "dumpsys", "input_method"],
+        check=False,
+        delay_s=0.0,
+        log_output=False,
+        silent=True,
+        timeout_s=4.0,
+    )
+    ime_dump = proc_ime.stdout or ""
+    if isinstance(ime_dump, bytes):
+        ime_dump = ime_dump.decode("utf-8", errors="replace")
+
+    # Quick check before running heavier `dumpsys window windows`
+    prelim = _parse_ime_state_from_dumpsys(ime_dump)
+    if not prelim["visible"] and _IME_SHOWN_RE.search(ime_dump):
+        return prelim
+
+    proc_win = CommandRunner.run(
+        adb_prefix(device_serial) + ["shell", "dumpsys", "window", "windows"],
+        check=False,
+        delay_s=0.0,
+        log_output=False,
+        silent=True,
+        timeout_s=4.0,
+    )
+    win_dump = proc_win.stdout or ""
+    if isinstance(win_dump, bytes):
+        win_dump = win_dump.decode("utf-8", errors="replace")
+
+    screen_size = None
+    try:
+        screen_size = get_screen_size(device_serial)
+    except Exception:
+        screen_size = None
+
+    return _parse_ime_state_from_dumpsys(ime_dump, win_dump, screen_size=screen_size)

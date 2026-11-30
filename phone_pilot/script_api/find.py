@@ -534,15 +534,96 @@ def find_text(
     return None
 
 
+_IME_GROUNDING_CONTEXT_HINT = (
+    "This image is a cropped view of the on-screen soft keyboard (IME), which may be "
+    "a third-party custom-rendered keyboard containing keys, toolbar icons, emoji/sticker "
+    "tabs, candidate bars, or embedded banners. Locate the exact target within this keyboard area."
+)
+
+
+def get_ime_state(ctx: ScriptContext) -> dict:
+    """获取当前输入法（软键盘）可见状态与物理像素边界（Android/iOS 通用）。
+    Get current IME (soft keyboard) visibility and physical pixel bounds across platforms.
+    """
+    ui_driver = getattr(ctx.driver, "ui", None)
+    fn = getattr(ui_driver, "get_ime_state", None)
+    if callable(fn):
+        try:
+            res = fn()
+            if isinstance(res, dict):
+                return res
+        except Exception as e:
+            ctx._observe("get_ime_state", f"IME 状态检测异常: {e}", status="warn")
+    return {
+        "ok": True,
+        "visible": False,
+        "package": "",
+        "service": "",
+        "bounds": None,
+        "height": 0,
+        "source": "unavailable",
+    }
+
+
+def _parse_roi_spec(
+    ctx: ScriptContext,
+    roi: Optional[Any],
+    screen_size: tuple[int, int],
+    *,
+    fallback_bottom_ratio: float = 0.45,
+) -> tuple[Optional[tuple[int, int, int, int]], str, Optional[dict]]:
+    """Resolve ROI spec ('ime' | 'auto' | 'full' | 'x1,y1,x2,y2' | (x1,y1,x2,y2)) to pixel bounds."""
+    if roi is None:
+        return None, "", None
+
+    if isinstance(roi, str):
+        spec = roi.strip().lower()
+        if not spec or spec in ("full", "none"):
+            return None, "", None
+        if spec in ("ime", "auto"):
+            ime = get_ime_state(ctx)
+            ime_bounds = ime.get("bounds") if isinstance(ime, dict) else None
+            if ime.get("visible") and isinstance(ime_bounds, (list, tuple)) and len(ime_bounds) == 4:
+                b = tuple(int(v) for v in ime_bounds)
+                return b, _IME_GROUNDING_CONTEXT_HINT, ime
+            if spec == "ime":
+                sw, sh = screen_size
+                if sw > 0 and sh > 0:
+                    ratio = max(0.15, min(0.8, float(fallback_bottom_ratio)))
+                    y1 = int(round(sh * (1.0 - ratio)))
+                    return (0, y1, sw, sh), _IME_GROUNDING_CONTEXT_HINT, ime
+            return None, "", ime
+        # Custom "x1,y1,x2,y2"
+        parts = [p.strip() for p in spec.split(",")]
+        if len(parts) == 4:
+            try:
+                return tuple(int(float(p)) for p in parts), "", None
+            except ValueError:
+                return None, "", None
+        return None, "", None
+
+    if isinstance(roi, (list, tuple)) and len(roi) == 4:
+        try:
+            return tuple(int(float(v)) for v in roi), "", None
+        except (TypeError, ValueError):
+            return None, "", None
+
+    return None, "", None
+
+
 def find_vision(
     ctx: ScriptContext,
     target_prompt: str,
     *,
+    roi: Optional[Any] = None,
+    roi_padding: int = 0,
+    context_hint: str = "",
+    fallback_bottom_ratio: float = 0.45,
     client: Optional[Any] = None,
     _silent_fail: bool = False,
 ) -> Optional[UIElement]:
-    """通过多模态视觉大模型定位屏幕上的元素（黑盒/WebView/游戏通用兜底）。
-    Find element on screen via VLM multimodal vision grounding.
+    """通过多模态视觉大模型定位屏幕上的元素（黑盒/WebView/游戏/第三方输入法通用兜底）。
+    Find element on screen via VLM multimodal vision grounding (supports full-screen and ROI crop).
 
     若未配置 API Key，将安全跳过并返回 None，不抛出异常。
     If API is not configured, gracefully skips and returns None without raising errors.
@@ -550,6 +631,11 @@ def find_vision(
     Parameters / 参数:
         ctx: 脚本执行上下文 / Script execution context
         target_prompt: 目标视觉语义描述 / Target visual semantic description
+        roi: 可选感兴趣区域：None/"full"（全屏）、"ime"（输入法键盘区域）、"auto"（IME弹起时自动裁剪IME区域）、
+             或 [x1,y1,x2,y2] / "x1,y1,x2,y2" / Optional ROI spec
+        roi_padding: ROI 裁剪外扩像素 / Extra padding pixels around ROI
+        context_hint: 额外上下文提示词 / Optional context hint for VLM prompt
+        fallback_bottom_ratio: roi="ime" 且系统未上报键盘边界时的屏幕底部兜底比例 / Bottom screen fallback ratio
         client: 可选自定义 VisionGroundingClient / Optional custom client
         _silent_fail: 是否静默失败 / Suppress failure observation log
 
@@ -576,7 +662,26 @@ def find_vision(
             ctx._observe("find_vision", f"截图失败: {e}", status="fail")
         return None
 
-    result = grounding_client.ground(screenshot_bytes, target_prompt, screen_size)
+    resolved_roi, auto_hint, ime_state = _parse_roi_spec(
+        ctx,
+        roi,
+        screen_size,
+        fallback_bottom_ratio=fallback_bottom_ratio,
+    )
+    eff_hint = context_hint or auto_hint
+
+    if resolved_roi is not None:
+        result = grounding_client.ground(
+            screenshot_bytes,
+            target_prompt,
+            screen_size,
+            roi=resolved_roi,
+            roi_padding=roi_padding,
+            context_hint=eff_hint,
+        )
+    else:
+        result = grounding_client.ground(screenshot_bytes, target_prompt, screen_size)
+
     if not result.ok or not result.bounds:
         if not _silent_fail:
             ctx._observe("find_vision", f"'{target_prompt}' 未定位到 ({result.reason})", status="fail")
@@ -584,30 +689,62 @@ def find_vision(
 
     x1, y1, x2, y2 = result.bounds
     box_dict = {"x": x1, "y": y1, "w": max(1, x2 - x1), "h": max(1, y2 - y1)}
-    locator = {
+    locator: dict[str, Any] = {
         "type": "vision",
         "target_prompt": target_prompt,
         "normalized_box": result.normalized_box,
         "confidence": result.confidence,
     }
+    if result.roi is not None:
+        locator["roi"] = list(result.roi)
+
+    meta: dict[str, Any] = {
+        "normalized_box": result.normalized_box,
+        "confidence": result.confidence,
+        "grounding_reason": result.reason,
+    }
+    if result.roi is not None:
+        meta["roi"] = list(result.roi)
+    if ime_state is not None:
+        meta["ime"] = ime_state
 
     elem = _ui_element_from_box(
         ctx,
         box_dict,
         kind="vision",
         query=target_prompt,
-        method="vlm_grounding",
+        method="vlm_roi_grounding" if result.roi is not None else "vlm_grounding",
         text=result.label or target_prompt,
         locator=locator,
-        meta={
-            "normalized_box": result.normalized_box,
-            "confidence": result.confidence,
-            "grounding_reason": result.reason,
-        },
+        meta=meta,
     )
 
     ctx._observe("find_vision", f"视觉定位命中 '{target_prompt}': {result.bounds}", element=elem)
     return elem
+
+
+def find_ime_element(
+    ctx: ScriptContext,
+    target_prompt: str,
+    *,
+    client: Optional[Any] = None,
+    fallback_bottom_ratio: float = 0.45,
+    roi_padding: int = 0,
+    _silent_fail: bool = False,
+) -> Optional[UIElement]:
+    """在第三方输入法/软键盘区域内定位元素（默认：IME 感知 + ROI 视觉定位）。
+    Locate an element inside the on-screen soft keyboard / third-party IME using
+    IME bounds detection + cropped ROI VLM grounding (works on both Android and iOS).
+    """
+    return find_vision(
+        ctx,
+        target_prompt,
+        roi="ime",
+        roi_padding=roi_padding,
+        fallback_bottom_ratio=fallback_bottom_ratio,
+        client=client,
+        _silent_fail=_silent_fail,
+    )
 
 
 def find_text_list(

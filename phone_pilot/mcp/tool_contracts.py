@@ -547,7 +547,17 @@ _register(
         "B",
         required_keys_when_ok=["ok", "center", "bounds", "text"],
         required_keys_when_error=["ok", "error"],
-        optional_keys=["device_serial", "platform", "hint"],
+        optional_keys=["device_serial", "platform", "hint", "roi", "ime", "tapped"],
+    )
+)
+
+_register(
+    ToolContract(
+        "phone_ime_find",
+        "B",
+        required_keys_when_ok=["ok", "center", "bounds", "text", "ime"],
+        required_keys_when_error=["ok", "error"],
+        optional_keys=["device_serial", "platform", "hint", "roi", "ime", "tapped"],
     )
 )
 
@@ -700,6 +710,7 @@ _register(
             "screenshot_annotated_base64",
             "device_serial",
             "platform",
+            "ime",
             "focused",
             "focus_query",
             "total_elements_before",

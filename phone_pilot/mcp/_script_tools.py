@@ -20,7 +20,12 @@ from phone_pilot.mcp._helpers import (
 )
 from phone_pilot.script_api.runner import scroll_to_find
 from phone_pilot.script_api.popup_guard import PopupGuard
-from phone_pilot.script_api.find import find_text, find_vision
+from phone_pilot.script_api.find import (
+    find_text,
+    find_vision,
+    find_ime_element,
+    get_ime_state,
+)
 from phone_pilot.script_api.actions import launch_from_home
 from phone_pilot.script_api.context import RetryExhausted
 
@@ -426,6 +431,8 @@ def _phone_vision_find_sync(
     device_serial: str | None,
     prompt: str,
     platform: str,
+    roi: str = "auto",
+    tap: bool = False,
 ) -> dict:
     """Sync body for phone_vision_find."""
     resolved, plat, err = _resolve_device_serial(
@@ -448,7 +455,11 @@ def _phone_vision_find_sync(
             }
 
         ctx = _make_script_context(resolved, plat)
-        elem = find_vision(ctx, prompt, client=client)
+        roi_arg = roi.strip() if isinstance(roi, str) else roi
+        if roi_arg:
+            elem = find_vision(ctx, prompt, roi=roi_arg, client=client)
+        else:
+            elem = find_vision(ctx, prompt, client=client)
         if elem:
             center = (
                 elem.center()
@@ -463,7 +474,8 @@ def _phone_vision_find_sync(
             display_text = getattr(elem, "display_text", None) or getattr(
                 elem, "text", str(elem)
             )
-            return {
+            meta = getattr(elem, "meta", None) or {}
+            res: dict = {
                 "ok": True,
                 "center": list(center) if center else None,
                 "bounds": list(bounds) if bounds else None,
@@ -471,6 +483,15 @@ def _phone_vision_find_sync(
                 "device_serial": resolved,
                 "platform": plat,
             }
+            if isinstance(meta, dict):
+                if meta.get("roi") is not None:
+                    res["roi"] = meta["roi"]
+                if meta.get("ime") is not None:
+                    res["ime"] = meta["ime"]
+            if tap and center:
+                ctx.driver.input.tap(int(center[0]), int(center[1]))
+                res["tapped"] = True
+            return res
         return {
             "ok": False,
             "error": "not_found",
@@ -486,9 +507,11 @@ async def phone_vision_find(
     prompt: str,
     device_serial: str = "",
     platform: str = "auto",
+    roi: str = "auto",
+    tap: bool = False,
 ) -> dict:
-    """多模态视觉定位查找：直接通过自然语言语义定位界面元素（如'右上角跳过按钮'、'TAP TO START'）。
-    Multimodal vision grounding: locate element by visual prompt (e.g. 'close X button', 'skip ad button').
+    """多模态视觉定位查找：通过自然语言语义定位界面元素，默认支持 IME 感知 + ROI 裁剪定位。
+    Multimodal vision grounding: locate element by visual prompt with automatic IME ROI cropping.
 
     若未配置 API Key，将安全返回 error='vision_api_not_configured'。
 
@@ -496,9 +519,12 @@ async def phone_vision_find(
         prompt: 目标视觉语义描述 / Target visual semantic description
         device_serial: 设备序列号 / Device serial
         platform: 平台类型 / Platform type
+        roi: 感兴趣区域："auto"（默认，IME 弹起时自动裁剪键盘区域，否则全屏）、"ime"（强制键盘区域）、
+             "full"（全屏）、或 "x1,y1,x2,y2" / ROI mode
+        tap: 定位成功后是否直接点击 / Tap immediately when located
 
     Returns / 返回值:
-        dict: {"ok": True, "center": [x,y], "bounds": [x1,y1,x2,y2], "text": str}
+        dict: {"ok": True, "center": [x,y], "bounds": [x1,y1,x2,y2], "text": str, "roi": [...]}
         或 {"ok": False, "error": "vision_api_not_configured" | "not_found"}
     """
     return await asyncio.to_thread(
@@ -506,6 +532,116 @@ async def phone_vision_find(
         device_serial or None,
         prompt,
         platform,
+        roi,
+        tap,
+    )
+
+
+def _phone_ime_find_sync(
+    device_serial: str | None,
+    prompt: str,
+    platform: str,
+    tap: bool = False,
+    fallback_bottom_ratio: float = 0.45,
+) -> dict:
+    """Sync body for phone_ime_find."""
+    resolved, plat, err = _resolve_device_serial(
+        device_serial if device_serial and str(device_serial).strip() else None,
+        platform,
+    )
+    if err:
+        return err
+    try:
+        from phone_pilot.extensions.vision.grounding import VisionGroundingClient
+
+        client = VisionGroundingClient()
+        if not client.is_available():
+            return {
+                "ok": False,
+                "error": "vision_api_not_configured",
+                "hint": "Set PHONE_PILOT_VISION_API_KEY environment variable to enable IME ROI visual grounding.",
+                "device_serial": resolved,
+                "platform": plat,
+            }
+
+        ctx = _make_script_context(resolved, plat)
+        ime_state = get_ime_state(ctx)
+        elem = find_ime_element(
+            ctx,
+            prompt,
+            client=client,
+            fallback_bottom_ratio=fallback_bottom_ratio,
+        )
+        if elem:
+            center = (
+                elem.center()
+                if hasattr(elem, "center") and callable(elem.center)
+                else None
+            )
+            bounds = (
+                elem.bounds()
+                if hasattr(elem, "bounds") and callable(elem.bounds)
+                else None
+            )
+            display_text = getattr(elem, "display_text", None) or getattr(
+                elem, "text", str(elem)
+            )
+            meta = getattr(elem, "meta", None) or {}
+            res: dict = {
+                "ok": True,
+                "center": list(center) if center else None,
+                "bounds": list(bounds) if bounds else None,
+                "text": display_text,
+                "ime": ime_state,
+                "roi": meta.get("roi") if isinstance(meta, dict) else None,
+                "device_serial": resolved,
+                "platform": plat,
+            }
+            if tap and center:
+                ctx.driver.input.tap(int(center[0]), int(center[1]))
+                res["tapped"] = True
+            return res
+        return {
+            "ok": False,
+            "error": "not_found",
+            "ime": ime_state,
+            "device_serial": resolved,
+            "platform": plat,
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e), "device_serial": resolved, "platform": plat}
+
+
+@mcp.tool()
+async def phone_ime_find(
+    prompt: str,
+    device_serial: str = "",
+    platform: str = "auto",
+    tap: bool = False,
+    fallback_bottom_ratio: float = 0.45,
+) -> dict:
+    """第三方输入法/软键盘元素定位（默认：IME 感知 + ROI 裁剪 + VLM 视觉定位，Android & iOS 通用）。
+    Locate elements inside third-party or system soft keyboards (keys, toolbar icons,
+    emoji/sticker tabs, candidate bar, embedded banners) via IME bounds detection + ROI visual grounding.
+
+    Parameters / 参数:
+        prompt: 目标键盘元素描述（如'键盘上的发送键'、'表情图标'、'字母 A 键'、'键盘顶部广告关闭按钮'）
+        device_serial: 设备序列号 / Device serial
+        platform: 平台类型 ("android" | "ios" | "auto")
+        tap: 定位成功后是否直接点击，默认 False / Tap immediately when located
+        fallback_bottom_ratio: 未检测到精确键盘边界时的屏幕底部兜底比例，默认 0.45
+
+    Returns / 返回值:
+        dict: {"ok": True, "center": [x,y], "bounds": [x1,y1,x2,y2], "text": str, "ime": {...}, "roi": [...]}
+        或 {"ok": False, "error": "vision_api_not_configured" | "not_found"}
+    """
+    return await asyncio.to_thread(
+        _phone_ime_find_sync,
+        device_serial or None,
+        prompt,
+        platform,
+        tap,
+        fallback_bottom_ratio,
     )
 
 

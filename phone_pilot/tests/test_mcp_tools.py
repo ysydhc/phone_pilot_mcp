@@ -810,11 +810,11 @@ class TestContractValidation:
         assert len(missing) > 0
 
     def test_all_contracts_count(self):
-        """契约表总数应为 69。Contract table should have 69 entries."""
+        """契约表总数应为 70。Contract table should have 70 entries."""
         from phone_pilot.mcp.tool_contracts import get_all_contracts
 
         contracts = get_all_contracts()
-        assert len(contracts) == 69, f"Expected 69 contracts, got {len(contracts)}"
+        assert len(contracts) == 70, f"Expected 70 contracts, got {len(contracts)}"
 
 
 # ---------------------------------------------------------------------------
