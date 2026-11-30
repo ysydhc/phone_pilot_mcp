@@ -1,6 +1,6 @@
 # PhonePilot 跨平台能力成熟度矩阵（Single Source of Truth）
 
-> **最后核验日期**：`2026-11-30` | **对应版本**：`v0.14.0`  
+> **最后核验日期**：`2026-11-30` | **对应版本**：`v0.15.0`  
 > **治理规则**：本文件是 `phone_pilot` 三端能力状态的**唯一权威事实源**（原 `phone_pilot/FEATURE_MATRIX.md` 已收敛指向本文件）。任何跨平台驱动、MCP 工具或现场复原能力的变更必须同步更新本表。
 
 ---
@@ -48,8 +48,8 @@
 | `phone_get_page_state` + 编号标注图 | `GA` | `Beta` | `Beta` | `Exp` | 叠加编号边框截图 + `phone_tap_element(index)` 零二次 Dump 直点 |
 | `SemanticProjector` 焦点语义降噪 | `GA` | `GA` | `GA` | `GA` | 保序剪枝冗余容器（`index` 不变），上下文体积缩减 `>= 70%` |
 | Tier 2 本地 OCR 定位 (`Tesseract`) | `GA` | `GA` | `GA` | `GA` | 需宿主机安装 `tesseract` 与对应语言包（缺失时优雅返回错误字典不崩溃） |
-| Tier 3 VLM 视觉定位 (`VisionGrounding`) | `GA` | `GA` | `GA` | `GA` | OpenAI 兼容多模态接口输出 `[0,1000]` 归一化框，支持 ROI 裁剪反算与自动重试；未配置 API Key 时静默安全旁路 |
-| 第三方输入法 IME 感知 + ROI 定位 (`phone_ime_find`) | `GA` | `N/S` | `Beta` | `Exp` | Android `dumpsys` (`touchable region` / `mGivenVisibleInsets`)、iOS WDA `XCUIElementTypeKeyboard` 感知键盘区域并默认裁剪 ROI 走 VLM 定位 |
+| Tier 3 VLM 视觉定位 (`VisionGrounding` / `phone_vision_scan`) | `GA` | `GA` | `GA` | `GA` | JPEG 限幅压缩 + 持久化视觉锚点缓存（含局部像素校验）+ 单次全区扫描与批量定位 + 中/英/日多语种与 Flick 手势 |
+| 通用多窗口栈与第三方 IME 感知 (`get_window_stack` / `phone_ime_find`) | `GA` | `N/S` | `Beta` | `GA` | Android `dumpsys` (`touchable region` / `mGivenVisibleInsets`)、iOS WDA（含 iOS 27 `wda_container` 与 `Alert`/`Sheet`）感知并统一路由 ROI |
 | LLM 语义导航自愈 (`SemanticNavigator`) | `GA` | `Beta` | `Beta` | `Exp` | 精确/别名 ➔ LLM UI 树跨语种对齐（如“激励视频”↔`Rewarded`）➔ VLM 视觉兜底，已接入 `scene_restore` |
 
 ### 3. 交互控制、应用管理与系统能力
