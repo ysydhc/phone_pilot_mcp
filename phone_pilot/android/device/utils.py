@@ -4045,3 +4045,181 @@ def get_ime_state(device_serial: Optional[str]) -> dict:
         screen_size = None
 
     return _parse_ime_state_from_dumpsys(ime_dump, win_dump, screen_size=screen_size)
+
+
+_WIN_BLOCK_SPLIT_RE = re.compile(
+    r"(?m)^\s*Window\s+#(\d+)\s+Window\{[0-9a-fA-F]+\s+u\d+\s+([^\}\n]+)\}"
+)
+_WIN_PKG_RE = re.compile(r"\bpackage=([A-Za-z0-9_.-]+)")
+_WIN_TY_RE = re.compile(r"\bty=([A-Z0-9_]+)")
+_WIN_DECOR_IGNORE_KEYWORDS = (
+    "statusbar",
+    "navigationbar",
+    "screendecor",
+    "edgebackgesture",
+    "wallpaper",
+    "dockedstackdivider",
+    "letterbox",
+    "shellDropTarget",
+    "pip-resize",
+)
+
+
+def _extract_bounds_from_win_block(win_block: str) -> Optional[list[int]]:
+    """Extract visible/touchable [x1, y1, x2, y2] from a dumpsys window block."""
+    m_tr = _IME_TOUCHABLE_REGION_RE.search(win_block)
+    if m_tr:
+        rects = _IME_SKREGION_RECT_RE.findall(m_tr.group(1))
+        valid_rects = [
+            (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+            for r in rects
+            if int(r[2]) > int(r[0]) and int(r[3]) > int(r[1])
+        ]
+        if valid_rects:
+            return [
+                min(r[0] for r in valid_rects),
+                min(r[1] for r in valid_rects),
+                max(r[2] for r in valid_rects),
+                max(r[3] for r in valid_rects),
+            ]
+
+    for pat in _IME_FRAME_PATTERNS:
+        m_f = pat.search(win_block)
+        if m_f:
+            x1 = int(round(float(m_f.group(1))))
+            y1 = int(round(float(m_f.group(2))))
+            x2 = int(round(float(m_f.group(3))))
+            y2 = int(round(float(m_f.group(4))))
+            for ipat in _IME_GIVEN_INSETS_PATTERNS:
+                m_in = ipat.search(win_block)
+                if m_in:
+                    il, it, ir, ib = (int(m_in.group(i)) for i in range(1, 5))
+                    if any((il, it, ir, ib)):
+                        nx1, ny1, nx2, ny2 = x1 + il, y1 + it, x2 - ir, y2 - ib
+                        if nx2 > nx1 and ny2 > ny1:
+                            x1, y1, x2, y2 = nx1, ny1, nx2, ny2
+                        break
+            if x2 > x1 and y2 > y1:
+                return [x1, y1, x2, y2]
+    return None
+
+
+def _parse_window_stack_from_dumpsys(
+    window_dump: str,
+    screen_size: Optional[tuple[int, int]] = None,
+) -> list[dict]:
+    """Parse visible interactive windows (ime / overlay / dialog / application) in Z-order (top to bottom)."""
+    if not window_dump:
+        return []
+    matches = list(_WIN_BLOCK_SPLIT_RE.finditer(window_dump))
+    if not matches:
+        return []
+
+    sw = int(screen_size[0]) if screen_size and screen_size[0] > 0 else 0
+    sh = int(screen_size[1]) if screen_size and screen_size[1] > 0 else 0
+    screen_area = sw * sh if sw > 0 and sh > 0 else 0
+
+    windows: list[dict] = []
+    for idx, m in enumerate(matches):
+        title = m.group(2).strip()
+        title_l = title.lower()
+        if any(kw.lower() in title_l for kw in _WIN_DECOR_IGNORE_KEYWORDS):
+            continue
+
+        start = m.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else min(len(window_dump), start + 4500)
+        block = window_dump[start:end]
+
+        # Skip hidden / surface-less windows
+        if re.search(r"\bmHasSurface=false\b", block, re.IGNORECASE):
+            continue
+        if re.search(r"\bisOnScreen=false\b", block, re.IGNORECASE):
+            continue
+        if re.search(r"\bmViewVisibility=0x[48]\b", block, re.IGNORECASE):
+            continue
+        if not (
+            re.search(r"\bmHasSurface=true\b", block, re.IGNORECASE)
+            or re.search(r"\bisOnScreen=true\b", block, re.IGNORECASE)
+            or re.search(r"\bisVisible=true\b", block, re.IGNORECASE)
+        ):
+            continue
+
+        bounds = _extract_bounds_from_win_block(block)
+        if not bounds:
+            continue
+        w_area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1])
+        if w_area <= 16:
+            continue
+
+        m_pkg = _WIN_PKG_RE.search(block)
+        pkg = m_pkg.group(1) if m_pkg else (title.split("/", 1)[0] if "/" in title else "")
+        m_ty = _WIN_TY_RE.search(block)
+        ty = m_ty.group(1).upper() if m_ty else ""
+
+        is_ime = (
+            ty == "INPUT_METHOD"
+            or "inputmethod" in title_l
+            or bool(re.search(r"\bmIsImWindow=true\b", block, re.IGNORECASE))
+        )
+        if is_ime:
+            win_type = "ime"
+        elif ty in (
+            "APPLICATION_OVERLAY",
+            "SYSTEM_ALERT",
+            "SYSTEM_OVERLAY",
+            "PHONE",
+            "TOAST",
+            "SYSTEM_DIALOG",
+            "SYSTEM_ERROR",
+        ) or bool(re.search(r"\bmWindowingMode=pinned\b", block, re.IGNORECASE)):
+            win_type = "overlay"
+        elif ty in (
+            "APPLICATION_SUB_PANEL",
+            "APPLICATION_PANEL",
+            "APPLICATION_ATTACHED_DIALOG",
+            "APPLICATION_ABOVE_SUB_PANEL",
+        ) or "popupwindow" in title_l or "dialog" in title_l:
+            win_type = "dialog"
+        elif ty == "APPLICATION" and screen_area > 0 and w_area < screen_area * 0.78:
+            win_type = "dialog"
+        elif ty in ("BASE_APPLICATION", "APPLICATION", ""):
+            win_type = "application"
+        else:
+            # Skip non-interactive system windows (e.g. STATUS_BAR, NAVIGATION_BAR)
+            continue
+
+        windows.append(
+            {
+                "type": win_type,
+                "name": title,
+                "package": pkg,
+                "bounds": bounds,
+                "visible": True,
+                "touchable": True,
+                "z_order": len(windows),
+            }
+        )
+    return windows
+
+
+def get_window_stack(device_serial: Optional[str]) -> list[dict]:
+    """Get visible interactive Android windows in Z-order (top to bottom)."""
+    if not device_serial:
+        return []
+    proc = CommandRunner.run(
+        adb_prefix(device_serial) + ["shell", "dumpsys", "window", "windows"],
+        check=False,
+        delay_s=0.0,
+        log_output=False,
+        silent=True,
+        timeout_s=4.0,
+    )
+    win_dump = proc.stdout or ""
+    if isinstance(win_dump, bytes):
+        win_dump = win_dump.decode("utf-8", errors="replace")
+    screen_size = None
+    try:
+        screen_size = get_screen_size(device_serial)
+    except Exception:
+        screen_size = None
+    return _parse_window_stack_from_dumpsys(win_dump, screen_size=screen_size)

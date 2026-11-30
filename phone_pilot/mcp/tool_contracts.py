@@ -547,7 +547,17 @@ _register(
         "B",
         required_keys_when_ok=["ok", "center", "bounds", "text"],
         required_keys_when_error=["ok", "error"],
-        optional_keys=["device_serial", "platform", "hint", "roi", "ime", "tapped"],
+        optional_keys=["device_serial", "platform", "hint", "roi", "ime", "tapped", "cache_hit", "action_result"],
+    )
+)
+
+_register(
+    ToolContract(
+        "phone_vision_scan",
+        "B",
+        required_keys_when_ok=["ok", "elements", "element_count"],
+        required_keys_when_error=["ok", "error"],
+        optional_keys=["device_serial", "platform", "hint", "roi", "elements"],
     )
 )
 
@@ -557,7 +567,7 @@ _register(
         "B",
         required_keys_when_ok=["ok", "center", "bounds", "text", "ime"],
         required_keys_when_error=["ok", "error"],
-        optional_keys=["device_serial", "platform", "hint", "roi", "ime", "tapped"],
+        optional_keys=["device_serial", "platform", "hint", "roi", "ime", "tapped", "cache_hit", "action_result"],
     )
 )
 
@@ -711,6 +721,7 @@ _register(
             "device_serial",
             "platform",
             "ime",
+            "windows",
             "focused",
             "focus_query",
             "total_elements_before",

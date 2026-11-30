@@ -252,6 +252,9 @@ def selector_to_wda_predicate(selector: dict) -> str:
     return " AND ".join(clauses)
 
 
+_IOS_GLOBE_LABELS = frozenset({"next keyboard", "下一个键盘", "次のキーボード"})
+
+
 def extract_keyboard_state(
     source: Union[str, dict],
     scale: float = 1.0,
@@ -259,17 +262,31 @@ def extract_keyboard_state(
 ) -> dict:
     """Extract iOS soft keyboard (including third-party Keyboard Extensions) bounds from WDA source.
 
+    Supports both:
+    1. Classic `XCUIElementTypeKeyboard` / `Keyboard` nodes (iOS 15-18).
+    2. Modern iOS third-party Keyboard Extensions where WDA omits `type="Keyboard"` but
+       exposes `traits` containing `KeyboardKey` (e.g. globe/dictation buttons) inside a
+       bottom-anchored container `Other` node.
+
     Returns a unified IME state dict:
         {"ok": True, "visible": bool, "package": str, "service": str,
          "bounds": [x1, y1, x2, y2] | None, "height": int, "source": str}
     """
     root = _as_dict(source)
+    root_rect = root.get("rect", {}) or {}
+    root_w_pt = float(root_rect.get("width", 0) or 0)
+    root_h_pt = float(root_rect.get("height", 0) or 0)
+
     found_keyboard = False
     best_bounds: Optional[list[int]] = None
     best_area = 0
+    fallback_container_bounds: Optional[list[int]] = None
+    fallback_container_area = 0
+    found_keyboard_key = False
 
-    def _walk(node: dict) -> None:
+    def _walk(node: dict, ancestors: list[dict]) -> None:
         nonlocal found_keyboard, best_bounds, best_area
+        nonlocal fallback_container_bounds, fallback_container_area, found_keyboard_key
         if not isinstance(node, dict):
             return
         node_type = _strip_xcui_prefix(str(node.get("type") or ""))
@@ -289,12 +306,42 @@ def extract_keyboard_state(
                 if area > best_area:
                     best_area = area
                     best_bounds = [x, y, x + w, y + h]
+        else:
+            traits = str(node.get("traits") or "")
+            label_l = str(node.get("label") or "").strip().lower()
+            is_key_node = ("KeyboardKey" in traits) or (label_l in _IOS_GLOBE_LABELS)
+            if is_key_node and node.get("isVisible") is not False and str(node.get("isVisible")).lower() != "false":
+                found_keyboard_key = True
+                # Walk ancestors from nearest to farthest to find the enclosing keyboard container
+                for anc in reversed(ancestors):
+                    ar = anc.get("rect", {}) or {}
+                    ax = float(ar.get("x", 0) or 0)
+                    ay = float(ar.get("y", 0) or 0)
+                    aw = float(ar.get("width", 0) or 0)
+                    ah = float(ar.get("height", 0) or 0)
+                    if aw <= 0 or ah <= 0 or ay <= 0:
+                        continue
+                    # Container should span at least half the width and not be the full-screen window
+                    if root_w_pt > 0 and aw < root_w_pt * 0.5:
+                        continue
+                    if root_h_pt > 0 and (ah >= root_h_pt * 0.85 or ah < root_h_pt * 0.15):
+                        continue
+                    scaled = _scale_rect(ar, scale) if scale != 1.0 else ar
+                    sx, sy = int(scaled.get("x", 0)), int(scaled.get("y", 0))
+                    sw, sh = int(scaled.get("width", 0)), int(scaled.get("height", 0))
+                    area = sw * sh
+                    if area > fallback_container_area:
+                        fallback_container_area = area
+                        fallback_container_bounds = [sx, sy, sx + sw, sy + sh]
+                    break
+
+        next_ancestors = ancestors + [node]
         for child in node.get("children", []) or []:
-            _walk(child)
+            _walk(child, next_ancestors)
 
-    _walk(root)
+    _walk(root, [])
 
-    if not found_keyboard:
+    if not found_keyboard and not found_keyboard_key:
         return {
             "ok": True,
             "visible": False,
@@ -306,7 +353,10 @@ def extract_keyboard_state(
         }
 
     src_tag = "wda"
-    if best_bounds is None and screen_size and screen_size[0] > 0 and screen_size[1] > 0:
+    if best_bounds is None and fallback_container_bounds is not None:
+        best_bounds = fallback_container_bounds
+        src_tag = "wda_container"
+    elif best_bounds is None and screen_size and screen_size[0] > 0 and screen_size[1] > 0:
         sw, sh = int(screen_size[0]), int(screen_size[1])
         best_bounds = [0, int(round(sh * 0.58)), sw, sh]
         src_tag = "wda_heuristic"
@@ -323,6 +373,87 @@ def extract_keyboard_state(
     }
 
 
+def extract_window_stack(
+    source: Union[str, dict],
+    scale: float = 1.0,
+    screen_size: Optional[tuple[int, int]] = None,
+) -> list[dict]:
+    """Extract visible interactive iOS windows (ime / dialog / application) in Z-order."""
+    root = _as_dict(source)
+    windows: list[dict] = []
+
+    ime = extract_keyboard_state(root, scale=scale, screen_size=screen_size)
+    if ime.get("visible") and ime.get("bounds"):
+        windows.append(
+            {
+                "type": "ime",
+                "name": "Keyboard",
+                "package": str(ime.get("package") or ""),
+                "bounds": list(ime["bounds"]),
+                "visible": True,
+                "touchable": True,
+                "z_order": len(windows),
+            }
+        )
+
+    dialogs: list[dict] = []
+
+    def _find_dialogs(node: dict) -> None:
+        if not isinstance(node, dict):
+            return
+        nt = _strip_xcui_prefix(str(node.get("type") or ""))
+        if nt in ("Alert", "Sheet"):
+            if node.get("isVisible") is not False and str(node.get("isVisible")).lower() != "false":
+                raw_rect = node.get("rect", {}) or {}
+                rect = _scale_rect(raw_rect, scale) if scale != 1.0 else raw_rect
+                x, y = int(rect.get("x", 0)), int(rect.get("y", 0))
+                w, h = int(rect.get("width", 0)), int(rect.get("height", 0))
+                if w > 0 and h > 0:
+                    dialogs.append(
+                        {
+                            "type": "dialog",
+                            "name": str(node.get("label") or node.get("name") or nt),
+                            "package": "",
+                            "bounds": [x, y, x + w, y + h],
+                            "visible": True,
+                            "touchable": True,
+                        }
+                    )
+        for child in node.get("children", []) or []:
+            _find_dialogs(child)
+
+    _find_dialogs(root)
+    for dlg in dialogs:
+        dlg["z_order"] = len(windows)
+        windows.append(dlg)
+
+    raw_app_rect = root.get("rect", {}) or {}
+    app_rect = _scale_rect(raw_app_rect, scale) if scale != 1.0 else raw_app_rect
+    aw, ah = int(app_rect.get("width", 0)), int(app_rect.get("height", 0))
+    if aw <= 0 or ah <= 0:
+        if screen_size and screen_size[0] > 0 and screen_size[1] > 0:
+            app_bounds = [0, 0, int(screen_size[0]), int(screen_size[1])]
+        else:
+            app_bounds = None
+    else:
+        ax, ay = int(app_rect.get("x", 0)), int(app_rect.get("y", 0))
+        app_bounds = [ax, ay, ax + aw, ay + ah]
+
+    if app_bounds:
+        windows.append(
+            {
+                "type": "application",
+                "name": str(root.get("label") or root.get("name") or "Application"),
+                "package": "",
+                "bounds": app_bounds,
+                "visible": True,
+                "touchable": True,
+                "z_order": len(windows),
+            }
+        )
+    return windows
+
+
 __all__ = [
     "parse_wda_source",
     "wda_node_to_universal",
@@ -332,4 +463,5 @@ __all__ = [
     "find_in_source",
     "selector_to_wda_predicate",
     "extract_keyboard_state",
+    "extract_window_stack",
 ]

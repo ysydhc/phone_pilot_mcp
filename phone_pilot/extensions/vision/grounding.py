@@ -35,6 +35,8 @@ class VisionGroundingConfig:
     model: str = "qwen-vl-max"
     timeout: float = 30.0
     max_retries: int = 1
+    max_image_side: int = 1080
+    jpeg_quality: int = 85
 
     @classmethod
     def from_env(cls) -> VisionGroundingConfig:
@@ -230,11 +232,50 @@ def parse_vlm_grounding_response(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+def _prepare_image_for_vlm(
+    image_bytes: bytes,
+    *,
+    max_side: int = 1080,
+    jpeg_quality: int = 85,
+) -> tuple[bytes, str]:
+    """Resize oversized screenshots and compress to JPEG to cut VLM latency & token cost.
+
+    Normalized [0, 1000] coordinates returned by the VLM are scale-invariant, so downscaling
+    preserves full-screen physical pixel mapping accuracy. Falls back to raw PNG bytes if
+    decoding fails (e.g. synthetic dummy bytes in unit tests).
+    """
+    if not image_bytes or len(image_bytes) < 16:
+        return image_bytes, "image/png"
+    try:
+        import cv2
+        import numpy as np
+
+        arr = np.frombuffer(image_bytes, np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return image_bytes, "image/png"
+        h, w = img.shape[:2]
+        if max_side > 0 and max(h, w) > max_side:
+            scale = max_side / float(max(h, w))
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        q = max(40, min(95, int(jpeg_quality)))
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+        if ok and len(buf) > 0:
+            return buf.tobytes(), "image/jpeg"
+    except Exception:
+        pass
+    return image_bytes, "image/png"
+
+
 def build_grounding_prompt(target_prompt: str, *, context_hint: str = "") -> str:
-    """Build standardized prompt for multimodal GUI element detection."""
+    """Build standardized multilingual (EN/ZH/JA) prompt for multimodal GUI element detection."""
     hint_block = f"Context: {context_hint.strip()}\n" if context_hint and context_hint.strip() else ""
     return (
-        f"You are a mobile GUI element detector. Locate the element described as: '{target_prompt}'.\n"
+        f"You are a mobile GUI element detector supporting English, Chinese, and Japanese "
+        f"(including Hiragana/Katakana 12-key flick keyboards, icons, emojis, dialogs, and overlays). "
+        f"Locate the element described as: '{target_prompt}'.\n"
         f"{hint_block}"
         "Return a JSON object in this exact format:\n"
         "{\n"
@@ -246,6 +287,51 @@ def build_grounding_prompt(target_prompt: str, *, context_hint: str = "") -> str
         "Where coordinates are normalized integers on a 0 to 1000 scale relative to image height and width.\n"
         "If the target element is NOT visible on the screen or cannot be identified, return:\n"
         '{"found": false, "box": null, "confidence": 0.0, "description": "not found"}\n'
+        "Do not include any extra text outside the JSON block."
+    )
+
+
+def build_batch_grounding_prompt(
+    target_prompts: Sequence[str], *, context_hint: str = ""
+) -> str:
+    """Build prompt to locate multiple UI targets in a single VLM call."""
+    hint_block = f"Context: {context_hint.strip()}\n" if context_hint and context_hint.strip() else ""
+    items_str = "\n".join(f"- {p}" for p in target_prompts)
+    return (
+        "You are a mobile GUI element detector supporting English, Chinese, and Japanese "
+        "(including 12-key Japanese flick keyboards, icons, emojis, dialogs, and overlays).\n"
+        f"Locate ALL of the following targets in this image:\n{items_str}\n"
+        f"{hint_block}"
+        "Return a JSON object in this exact format:\n"
+        "{\n"
+        '  "results": {\n'
+        '    "<exact target string>": {"found": true, "box": {"ymin": int, "xmin": int, "ymax": int, "xmax": int}, "confidence": 0.95, "description": "..."},\n'
+        '    "<missing target>": {"found": false, "box": null, "confidence": 0.0, "description": "not found"}\n'
+        "  }\n"
+        "}\n"
+        "Coordinates MUST be normalized integers on a 0 to 1000 scale relative to image height and width.\n"
+        "Do not include any extra text outside the JSON block."
+    )
+
+
+def build_scan_elements_prompt(
+    *, max_elements: int = 30, context_hint: str = ""
+) -> str:
+    """Build prompt to enumerate all interactive elements in the image/ROI in one VLM call."""
+    hint_block = f"Context: {context_hint.strip()}\n" if context_hint and context_hint.strip() else ""
+    return (
+        "You are a mobile GUI element scanner supporting English, Chinese, and Japanese "
+        "(including custom keyboards, Hiragana/Katakana keys, toolbars, tabs, icons, emojis, dialogs, and overlays).\n"
+        f"List up to {max(1, int(max_elements))} distinct interactive UI elements visible in this image "
+        "(buttons, keys, icons, tabs, inputs, close buttons, toggles).\n"
+        f"{hint_block}"
+        "Return a JSON object in this exact format:\n"
+        "{\n"
+        '  "elements": [\n'
+        '    {"label": "concise label or key text", "type": "button|key|icon|tab|input|toggle|close|emoji", "box": {"ymin": int, "xmin": int, "ymax": int, "xmax": int}, "confidence": 0.9}\n'
+        "  ]\n"
+        "}\n"
+        "Coordinates MUST be normalized integers on a 0 to 1000 scale relative to image height and width.\n"
         "Do not include any extra text outside the JSON block."
     )
 
@@ -347,7 +433,12 @@ class VisionGroundingClient:
                 logger.debug("ROI crop failed (%s), falling back to full-screen grounding", exc)
 
         prompt = build_grounding_prompt(target_prompt, context_hint=context_hint)
-        b64_image = base64.b64encode(send_bytes).decode("ascii")
+        prepared_bytes, mime_type = _prepare_image_for_vlm(
+            send_bytes,
+            max_side=self.config.max_image_side,
+            jpeg_quality=self.config.jpeg_quality,
+        )
+        b64_image = base64.b64encode(prepared_bytes).decode("ascii")
 
         payload = {
             "model": self.config.model,
@@ -359,7 +450,7 @@ class VisionGroundingClient:
                         {
                             "type": "image_url",
                             "image_url": {
-                                "url": f"data:image/png;base64,{b64_image}",
+                                "url": f"data:{mime_type};base64,{b64_image}",
                             },
                         },
                     ],
@@ -469,3 +560,243 @@ class VisionGroundingClient:
             label=target_prompt,
             reason="request_failed: unknown",
         )
+
+    def _prepare_roi_payload(
+        self,
+        image_bytes: bytes,
+        screen_size: tuple[int, int],
+        roi: Sequence[int | float] | None,
+        roi_padding: int,
+    ) -> tuple[bytes, str, tuple[int, int, int, int] | None, int, int, int, int]:
+        """Crop ROI (if provided) and compress image for VLM transport."""
+        width, height = screen_size
+        active_roi: tuple[int, int, int, int] | None = None
+        send_bytes = image_bytes
+        target_w, target_h = width, height
+        offset_x, offset_y = 0, 0
+        if roi is not None:
+            try:
+                rx1, ry1, rx2, ry2 = clamp_roi(roi, width, height, padding=roi_padding)
+                from phone_pilot.extensions.vision.crop import crop_image_bytes
+
+                cropped = crop_image_bytes(image_bytes, bounds=(rx1, ry1, rx2, ry2))
+                if cropped and len(cropped) >= 16:
+                    send_bytes = cropped
+                    active_roi = (rx1, ry1, rx2, ry2)
+                    offset_x, offset_y = rx1, ry1
+                    target_w = max(1, rx2 - rx1)
+                    target_h = max(1, ry2 - ry1)
+            except Exception as exc:
+                logger.debug("ROI crop failed (%s), falling back to full-screen", exc)
+
+        prepared_bytes, mime_type = _prepare_image_for_vlm(
+            send_bytes,
+            max_side=self.config.max_image_side,
+            jpeg_quality=self.config.jpeg_quality,
+        )
+        return prepared_bytes, mime_type, active_roi, offset_x, offset_y, target_w, target_h
+
+    def _call_vlm_json(
+        self,
+        prepared_bytes: bytes,
+        mime_type: str,
+        prompt: str,
+        *,
+        max_tokens: int = 1024,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Send multimodal prompt to VLM with retry and parse JSON dict response."""
+        b64_image = base64.b64encode(prepared_bytes).decode("ascii")
+        payload = {
+            "model": self.config.model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime_type};base64,{b64_image}"},
+                        },
+                    ],
+                }
+            ],
+            "temperature": 0.1,
+            "max_tokens": max_tokens,
+        }
+        base = (self.config.base_url or "https://api.openai.com/v1").rstrip("/")
+        url = f"{base}/chat/completions"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.config.api_key}",
+            "User-Agent": "curl/8.4.0",
+        }
+        data = json.dumps(payload).encode("utf-8")
+        attempts = max(1, 1 + int(getattr(self.config, "max_retries", 0) or 0))
+        last_err: str | None = None
+        for attempt in range(attempts):
+            try:
+                resp_bytes = self._http_transport(url, headers, data, self.config.timeout)
+                resp_dict = json.loads(resp_bytes.decode("utf-8"))
+                choices = resp_dict.get("choices", [])
+                if not choices:
+                    last_err = "empty_vlm_response"
+                    continue
+                content = choices[0].get("message", {}).get("content", "")
+                parsed = parse_vlm_grounding_response(content)
+                if parsed is not None:
+                    return parsed, None
+                last_err = "parse_failure"
+            except urllib.error.HTTPError as e:
+                last_err = f"http_error_{e.code}: {e.reason}"
+                if 400 <= e.code < 500 and e.code != 429:
+                    return None, last_err
+            except Exception as e:
+                last_err = f"request_failed: {str(e)}"
+        return None, last_err
+
+    def ground_batch(
+        self,
+        image_bytes: bytes,
+        target_prompts: Sequence[str],
+        screen_size: tuple[int, int],
+        *,
+        roi: Sequence[int | float] | None = None,
+        roi_padding: int = 0,
+        context_hint: str = "",
+    ) -> dict[str, GroundingResult]:
+        """Locate multiple target prompts in a single VLM call."""
+        prompts = [str(p).strip() for p in target_prompts if str(p).strip()]
+        if not prompts:
+            return {}
+        if not self.is_available():
+            return {
+                p: GroundingResult(ok=False, label=p, reason="vision_api_not_configured")
+                for p in prompts
+            }
+        width, height = screen_size
+        if not image_bytes or len(image_bytes) < 16 or width <= 0 or height <= 0:
+            return {
+                p: GroundingResult(ok=False, label=p, reason="invalid_image_or_size")
+                for p in prompts
+            }
+
+        prepared, mime, active_roi, ox, oy, tw, th = self._prepare_roi_payload(
+            image_bytes, screen_size, roi, roi_padding
+        )
+        prompt_text = build_batch_grounding_prompt(prompts, context_hint=context_hint)
+        parsed, err = self._call_vlm_json(
+            prepared, mime, prompt_text, max_tokens=min(2048, 256 * len(prompts) + 256)
+        )
+        if not parsed:
+            return {
+                p: GroundingResult(ok=False, label=p, reason=err or "batch_failed", roi=active_roi)
+                for p in prompts
+            }
+
+        raw_map = parsed.get("results") if isinstance(parsed.get("results"), dict) else parsed
+        out: dict[str, GroundingResult] = {}
+        for p in prompts:
+            item = raw_map.get(p) if isinstance(raw_map, dict) else None
+            if not isinstance(item, dict) or not item.get("found") or not item.get("box"):
+                out[p] = GroundingResult(
+                    ok=False,
+                    label=p,
+                    reason="element_not_found",
+                    roi=active_roi,
+                )
+                continue
+            try:
+                x1, y1, x2, y2, _ = denormalize_box(item["box"], tw, th, scale=1000.0)
+                ax1 = max(0, min(width - 1, x1 + ox))
+                ay1 = max(0, min(height - 1, y1 + oy))
+                ax2 = max(ax1 + 1, min(width, x2 + ox))
+                ay2 = max(ay1 + 1, min(height, y2 + oy))
+                out[p] = GroundingResult(
+                    ok=True,
+                    center=((ax1 + ax2) // 2, (ay1 + ay2) // 2),
+                    bounds=(ax1, ay1, ax2, ay2),
+                    confidence=float(item.get("confidence", 0.9)),
+                    label=str(item.get("description") or p),
+                    roi=active_roi,
+                )
+            except Exception as exc:
+                out[p] = GroundingResult(
+                    ok=False, label=p, reason=f"invalid_box: {exc}", roi=active_roi
+                )
+        return out
+
+    def scan_elements(
+        self,
+        image_bytes: bytes,
+        screen_size: tuple[int, int],
+        *,
+        roi: Sequence[int | float] | None = None,
+        roi_padding: int = 0,
+        max_elements: int = 30,
+        context_hint: str = "",
+    ) -> dict[str, Any]:
+        """Enumerate all interactive elements inside the full screen or ROI in one VLM call."""
+        if not self.is_available():
+            return {"ok": False, "error": "vision_api_not_configured", "elements": []}
+        width, height = screen_size
+        if not image_bytes or len(image_bytes) < 16 or width <= 0 or height <= 0:
+            return {"ok": False, "error": "invalid_image_or_size", "elements": []}
+
+        prepared, mime, active_roi, ox, oy, tw, th = self._prepare_roi_payload(
+            image_bytes, screen_size, roi, roi_padding
+        )
+        prompt_text = build_scan_elements_prompt(
+            max_elements=max_elements, context_hint=context_hint
+        )
+        parsed, err = self._call_vlm_json(prepared, mime, prompt_text, max_tokens=2048)
+        if not parsed:
+            return {
+                "ok": False,
+                "error": err or "scan_failed",
+                "roi": list(active_roi) if active_roi else None,
+                "elements": [],
+            }
+
+        raw_elems = parsed.get("elements")
+        if not isinstance(raw_elems, list):
+            return {
+                "ok": False,
+                "error": "invalid_scan_response",
+                "roi": list(active_roi) if active_roi else None,
+                "elements": [],
+            }
+
+        elements: list[dict[str, Any]] = []
+        for item in raw_elems[: max(1, int(max_elements))]:
+            if not isinstance(item, dict) or not item.get("box"):
+                continue
+            try:
+                x1, y1, x2, y2, _ = denormalize_box(item["box"], tw, th, scale=1000.0)
+                ax1 = max(0, min(width - 1, x1 + ox))
+                ay1 = max(0, min(height - 1, y1 + oy))
+                ax2 = max(ax1 + 1, min(width, x2 + ox))
+                ay2 = max(ay1 + 1, min(height, y2 + oy))
+                elements.append(
+                    {
+                        "index": len(elements),
+                        "label": str(item.get("label") or "").strip(),
+                        "type": str(item.get("type") or "button").strip().lower(),
+                        "center": [(ax1 + ax2) // 2, (ay1 + ay2) // 2],
+                        "bounds": [ax1, ay1, ax2, ay2],
+                        "confidence": float(item.get("confidence", 0.9)),
+                    }
+                )
+            except Exception:
+                continue
+
+        # Sort top-to-bottom, left-to-right and re-index
+        elements.sort(key=lambda e: (e["center"][1], e["center"][0]))
+        for idx, elem in enumerate(elements):
+            elem["index"] = idx
+
+        return {
+            "ok": True,
+            "elements": elements,
+            "element_count": len(elements),
+            "roi": list(active_roi) if active_roi else None,
+        }

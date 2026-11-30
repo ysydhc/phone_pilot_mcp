@@ -162,6 +162,39 @@ class TestIOSKeyboardExtractor:
         assert state["visible"] is False
         assert state["bounds"] is None
 
+    def test_ios_27_third_party_keyboard_without_keyboard_type_uses_container(self):
+        wda_source = {
+            "type": "Application",
+            "rect": {"x": 0, "y": 0, "width": 430, "height": 932},
+            "children": [
+                {
+                    "type": "Window",
+                    "rect": {"x": 0, "y": 0, "width": 430, "height": 932},
+                    "children": [
+                        {
+                            "type": "Other",
+                            "rect": {"x": 0, "y": 537, "width": 430, "height": 395},
+                            "children": [
+                                {
+                                    "type": "Button",
+                                    "label": "次のキーボード",
+                                    "value": "Simeji",
+                                    "traits": "KeyboardKey, Button",
+                                    "isVisible": "1",
+                                    "rect": {"x": 2, "y": 863, "width": 81, "height": 70},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        state = extract_keyboard_state(wda_source, scale=3.0, screen_size=(1290, 2796))
+        assert state["visible"] is True
+        assert state["source"] == "wda_container"
+        assert state["bounds"] == [0, 1611, 1290, 2796]
+        assert state["height"] == 1185
+
 
 class TestVisionRoiGrounding:
     """Test ROI crop + coordinate mapping back to full screen physical pixels."""
