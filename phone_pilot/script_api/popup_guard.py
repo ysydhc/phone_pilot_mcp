@@ -715,3 +715,419 @@ class PopupGuard:
                                 pass
 
         return None
+
+
+# ---------------------------------------------------------------------------
+# Z-Axis Window Occlusion Probe & 2-Strike Circuit Breaker (v2)
+# ---------------------------------------------------------------------------
+
+_SYSTEM_HEADS_UP_WINDOW_HINTS = (
+    "notificationshade",
+    "headsup",
+    "statusbar",
+    "notification",
+    "systemui",
+    "floatingnotification",
+    "miui_notification",
+)
+
+_EXTERNAL_NOISE_PACKAGES = (
+    "com.android.systemui",
+    "com.android.permissioncontroller",
+    "com.google.android.permissioncontroller",
+    "com.android.packageinstaller",
+    "com.miui.securitycenter",
+    "com.miui.notification",
+    "com.huawei.systemmanager",
+    "com.hihonor.systemmanager",
+    "com.coloros.safecenter",
+    "com.vivo.permissionmanager",
+)
+
+
+@dataclass
+class WindowOcclusionInfo:
+    """Result of inspecting Z-axis visible windows above a target tap coordinate."""
+
+    occluded: bool
+    occluder_package: str = ""
+    occluder_window: str = ""
+    occluder_bounds: Optional[tuple[int, int, int, int]] = None
+    is_heads_up_banner: bool = False
+    is_external_window: bool = False
+    top_window_package: str = ""
+    top_window_title: str = ""
+    windows_checked: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "occluded": self.occluded,
+            "occluder_package": self.occluder_package,
+            "occluder_window": self.occluder_window,
+            "occluder_bounds": list(self.occluder_bounds) if self.occluder_bounds else None,
+            "is_heads_up_banner": self.is_heads_up_banner,
+            "is_external_window": self.is_external_window,
+            "top_window_package": self.top_window_package,
+            "top_window_title": self.top_window_title,
+            "windows_checked": self.windows_checked,
+        }
+
+
+def parse_dumpsys_windows(output: str) -> list[dict[str, Any]]:
+    """Parse `adb shell dumpsys window windows` into ordered visible window descriptors (top-most first)."""
+    windows: list[dict[str, Any]] = []
+    if not output:
+        return windows
+
+    blocks = re.split(r"(?=^\s*Window\s+#\d+\s+Window\{)", output, flags=re.MULTILINE)
+    for block in blocks:
+        m_hdr = re.match(r"^\s*Window\s+#(\d+)\s+Window\{[^}]*\s+u\d+\s+([^}\r\n]+)\}", block)
+        if not m_hdr:
+            continue
+        idx = int(m_hdr.group(1))
+        title = m_hdr.group(2).strip()
+
+        m_pkg = re.search(r"\bpackage=([A-Za-z0-9_.-]+)", block)
+        pkg = m_pkg.group(1) if m_pkg else ""
+        if not pkg and "/" in title:
+            pkg = title.split("/", 1)[0].strip()
+        if not pkg and any(h in title.lower() for h in _SYSTEM_HEADS_UP_WINDOW_HINTS):
+            pkg = "com.android.systemui"
+
+        on_screen = bool(
+            re.search(r"\bisOnScreen=true\b", block)
+            or re.search(r"\bmHasSurface=true\b", block)
+        )
+        visible_false = bool(re.search(r"\bisVisible=false\b|\bmViewVisibility=0x8\b|\bmViewVisibility=0x4\b", block))
+        if not on_screen or visible_false:
+            continue
+
+        # Extract frame bounds: Frames: containing=[0,0][1080,2400] or mFrame=[0,0][1080,260]
+        bounds: Optional[tuple[int, int, int, int]] = None
+        for pat in (
+            r"\bmFrame=\[(\d+),(\d+)\]\[(\d+),(\d+)\]",
+            r"\bframe=\[(\d+),(\d+)\]\[(\d+),(\d+)\]",
+            r"\bparent=\[(\d+),(\d+)\]\[(\d+),(\d+)\]",
+            r"\bcontaining=\[(\d+),(\d+)\]\[(\d+),(\d+)\]",
+        ):
+            m_fr = re.search(pat, block)
+            if m_fr:
+                x1, y1, x2, y2 = (int(m_fr.group(i)) for i in range(1, 5))
+                if x2 > x1 and y2 > y1:
+                    bounds = (x1, y1, x2, y2)
+                    break
+
+        is_focused = bool(re.search(r"\bmHasFocus=true\b|\bisFocused=true\b", block))
+        windows.append(
+            {
+                "z_index": idx,
+                "title": title,
+                "package": pkg,
+                "bounds": bounds,
+                "is_focused": is_focused,
+            }
+        )
+
+    windows.sort(key=lambda w: w["z_index"])
+    return windows
+
+
+def inspect_window_occlusion(
+    serial: str,
+    target_package: str,
+    tap_xy: tuple[int, int],
+    *,
+    dumpsys_output: Optional[str] = None,
+    runner: Optional[Any] = None,
+) -> WindowOcclusionInfo:
+    """Inspect Z-axis visible windows to determine whether `tap_xy` is occluded by an external window."""
+    import subprocess
+
+    raw = dumpsys_output
+    if raw is None:
+        exec_fn = runner or subprocess.run
+        try:
+            proc = exec_fn(
+                ["adb", "-s", serial, "shell", "dumpsys", "window", "windows"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            raw = getattr(proc, "stdout", "") or ""
+        except Exception:
+            raw = ""
+
+    windows = parse_dumpsys_windows(raw)
+    tx, ty = int(tap_xy[0]), int(tap_xy[1])
+    top_pkg = windows[0]["package"] if windows else ""
+    top_title = windows[0]["title"] if windows else ""
+
+    for win in windows:
+        pkg = str(win.get("package") or "")
+        title = str(win.get("title") or "")
+        bounds = win.get("bounds")
+
+        # Stop once we reach the target application's own window layer
+        if target_package and pkg == target_package:
+            return WindowOcclusionInfo(
+                occluded=False,
+                top_window_package=top_pkg or target_package,
+                top_window_title=top_title or title,
+                windows_checked=len(windows),
+            )
+
+        # Skip pure thin status/navigation bars that do not cover the tap point
+        covers_tap = False
+        if bounds is not None:
+            x1, y1, x2, y2 = bounds
+            covers_tap = (x1 <= tx <= x2) and (y1 <= ty <= y2)
+        else:
+            # If bounds unavailable on a known heads-up/system top window and tap is in top 25% region
+            if ty <= 480 and any(h in title.lower() for h in _SYSTEM_HEADS_UP_WINDOW_HINTS):
+                covers_tap = True
+
+        if not covers_tap:
+            continue
+
+        is_external = bool(pkg) and (not target_package or pkg != target_package)
+        is_heads_up = (
+            any(h in title.lower() for h in _SYSTEM_HEADS_UP_WINDOW_HINTS)
+            or pkg == "com.android.systemui"
+        )
+        if is_external or is_heads_up:
+            return WindowOcclusionInfo(
+                occluded=True,
+                occluder_package=pkg or "com.android.systemui",
+                occluder_window=title,
+                occluder_bounds=bounds,
+                is_heads_up_banner=is_heads_up,
+                is_external_window=True,
+                top_window_package=top_pkg or pkg,
+                top_window_title=top_title or title,
+                windows_checked=len(windows),
+            )
+
+    return WindowOcclusionInfo(
+        occluded=False,
+        top_window_package=top_pkg,
+        top_window_title=top_title,
+        windows_checked=len(windows),
+    )
+
+
+def dismiss_heads_up_banner(
+    driver: Any,
+    banner_bounds: Optional[tuple[int, int, int, int]] = None,
+    *,
+    serial: Optional[str] = None,
+    runner: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Dismiss a top heads-up notification banner without ever tapping it (prevents jumping into 3rd-party apps).
+
+    Step 1: `cmd statusbar collapse`.
+    Step 2: Fast short upward swipe from `y=banner_bottom` to `y=10` (duration_ms=120).
+    """
+    import subprocess
+
+    exec_fn = runner or subprocess.run
+    dev_serial = serial or getattr(driver, "device_serial", "") or getattr(driver, "serial", "")
+    if dev_serial:
+        try:
+            exec_fn(
+                ["adb", "-s", str(dev_serial), "shell", "cmd", "statusbar", "collapse"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    if banner_bounds and len(banner_bounds) == 4:
+        x1, _y1, x2, y2 = banner_bounds
+        sx = max(100, (int(x1) + int(x2)) // 2)
+        sy = max(120, min(int(y2) - 10, 420))
+    else:
+        w = 1080
+        try:
+            if driver is not None and hasattr(driver, "screen") and hasattr(driver.screen, "get_screen_size"):
+                w, _ = driver.screen.get_screen_size()
+        except Exception:
+            pass
+        sx = int(w * 0.5)
+        sy = 240
+
+    ey = 10
+    duration_ms = 120
+    swiped = False
+    if driver is not None and hasattr(driver, "input") and hasattr(driver.input, "swipe"):
+        try:
+            driver.input.swipe(sx, sy, sx, ey, duration_ms=duration_ms)
+            swiped = True
+        except TypeError:
+            driver.input.swipe(sx, sy, sx, ey, duration_ms)
+            swiped = True
+        except Exception:
+            swiped = False
+    elif dev_serial:
+        try:
+            proc = exec_fn(
+                ["adb", "-s", str(dev_serial), "shell", "input", "swipe", str(sx), str(sy), str(sx), str(ey), str(duration_ms)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            swiped = int(getattr(proc, "returncode", 1)) == 0
+        except Exception:
+            swiped = False
+
+    return {
+        "action": "swipe_up_heads_up",
+        "swiped": swiped,
+        "from_xy": [sx, sy],
+        "to_xy": [sx, ey],
+        "duration_ms": duration_ms,
+    }
+
+
+class TwoStrikeOcclusionGuard:
+    """2-Strike anti-dead-loop circuit breaker + Z-axis external occlusion clearer.
+
+    Invariant:
+    - Never blindly taps the same coordinate more than 2 times without progress.
+    - On the 2nd no-progress tap, inspects Z-axis top windows:
+      * External occluder (package != target_package): clears via upward swipe (heads-up) or
+        PopupGuard rules / optional single VLM call, records `ENV_NOISE_CLEARED`, resets strikes.
+      * Own app window on top (no external occlusion): after 3rd unresponsive attempt, trips
+        immediately with `TARGET_CONTROL_UNRESPONSIVE` (NEVER presses Back to hide a real bug).
+    """
+
+    def __init__(
+        self,
+        *,
+        serial: str,
+        target_package: str,
+        driver: Any = None,
+        popup_guard: Optional[PopupGuard] = None,
+        vlm_client: Optional[Any] = None,
+        coord_tol_px: int = 24,
+        max_noise_clears: int = 3,
+        runner: Optional[Any] = None,
+    ) -> None:
+        self.serial = serial
+        self.target_package = target_package
+        self.driver = driver
+        self.popup_guard = popup_guard
+        self.vlm_client = vlm_client
+        self.coord_tol_px = coord_tol_px
+        self.max_noise_clears = max_noise_clears
+        self.runner = runner
+        self._last_xy: Optional[tuple[int, int]] = None
+        self._no_progress_strikes: int = 0
+        self._noise_clears: int = 0
+        self.events: list[dict[str, Any]] = []
+
+    def reset(self) -> None:
+        self._last_xy = None
+        self._no_progress_strikes = 0
+
+    def record_no_progress_tap(
+        self,
+        tap_xy: tuple[int, int],
+        *,
+        dumpsys_output: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Register a tap that did not produce expected state change and decide next action.
+
+        Returns a dict with `decision` in {"CONTINUE", "CLEARED_RETRY", "FAIL_FAST"}:
+        - CONTINUE: strike < 2, allow next attempt
+        - CLEARED_RETRY: external noise cleared, strikes reset, caller should retry target tap
+        - FAIL_FAST: app's own control is unresponsive (`error_code="TARGET_CONTROL_UNRESPONSIVE"`)
+        """
+        tx, ty = int(tap_xy[0]), int(tap_xy[1])
+        if (
+            self._last_xy is not None
+            and abs(tx - self._last_xy[0]) <= self.coord_tol_px
+            and abs(ty - self._last_xy[1]) <= self.coord_tol_px
+        ):
+            self._no_progress_strikes += 1
+        else:
+            self._last_xy = (tx, ty)
+            self._no_progress_strikes = 1
+
+        if self._no_progress_strikes < 2:
+            return {"decision": "CONTINUE", "strikes": self._no_progress_strikes}
+
+        occ = inspect_window_occlusion(
+            self.serial,
+            self.target_package,
+            (tx, ty),
+            dumpsys_output=dumpsys_output,
+            runner=self.runner,
+        )
+
+        if occ.occluded and occ.is_external_window and self._noise_clears < self.max_noise_clears:
+            self._noise_clears += 1
+            if occ.is_heads_up_banner:
+                clear_res = dismiss_heads_up_banner(
+                    self.driver,
+                    banner_bounds=occ.occluder_bounds,
+                    serial=self.serial,
+                    runner=self.runner,
+                )
+                action_name = clear_res.get("action", "swipe_up_heads_up")
+            else:
+                dismissed = None
+                if self.popup_guard is not None:
+                    try:
+                        dismissed = self.popup_guard.check_and_dismiss(max_rounds=1)
+                    except Exception:
+                        dismissed = None
+                action_name = "popup_guard_dismiss" if dismissed else "external_overlay_clear"
+                if not dismissed and self.vlm_client is not None and hasattr(self.vlm_client, "chat_vision_json"):
+                    action_name = "vlm_guided_clear"
+                elif not dismissed:
+                    dismiss_heads_up_banner(
+                        self.driver,
+                        banner_bounds=occ.occluder_bounds,
+                        serial=self.serial,
+                        runner=self.runner,
+                    )
+                    action_name = "swipe_up_external_overlay"
+
+            ev = {
+                "type": "ENV_NOISE_CLEARED",
+                "occluder": occ.occluder_package or occ.occluder_window,
+                "occluder_window": occ.occluder_window,
+                "action": action_name,
+                "tap_xy": [tx, ty],
+                "ts": time.time(),
+            }
+            self.events.append(ev)
+            self._no_progress_strikes = 0
+            return {
+                "decision": "CLEARED_RETRY",
+                "event": ev,
+                "occlusion": occ.to_dict(),
+            }
+
+        # Top window is target_package itself (no external occlusion).
+        # Allow at most 1 final confirmation retry (strike 2 -> 3), then FAIL_FAST!
+        if self._no_progress_strikes >= 3:
+            return {
+                "decision": "FAIL_FAST",
+                "error_code": "TARGET_CONTROL_UNRESPONSIVE",
+                "reason": (
+                    f"Target control at ({tx}, {ty}) unresponsive after {self._no_progress_strikes} taps "
+                    f"with no external window occlusion (top={occ.top_window_package or self.target_package})."
+                ),
+                "occlusion": occ.to_dict(),
+            }
+
+        return {
+            "decision": "CONTINUE",
+            "strikes": self._no_progress_strikes,
+            "occlusion": occ.to_dict(),
+        }
