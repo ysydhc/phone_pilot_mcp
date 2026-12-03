@@ -19,8 +19,24 @@ _log_captures: dict[str, dict] = {}
 _retained_log_captures: dict[str, dict] = {}
 
 
-def _build_cmd(serial: str, *, level: str, process: str = "") -> list[str]:
-    """Build the syslog stream command for the device's form factor."""
+def _build_cmd(
+    serial: str,
+    *,
+    level: str,
+    process: str = "",
+    engine: str = "auto",
+    bundle_id: str = "",
+    launch_args: list[str] | None = None,
+    terminate_existing: bool = True,
+) -> list[str]:
+    """Build the log stream command for the device's form factor.
+
+    - Simulator: ``xcrun simctl spawn <udid> log stream``
+    - Real device with ``engine="devicectl"`` (or ``engine="auto"`` + ``bundle_id``):
+      ``xcrun devicectl device process launch --device <udid> --console [--terminate-existing] <bundle_id>``
+      which streams unredacted ``NSLog`` / stdout output without iOS ``<private>`` masking.
+    - Real device default: ``pymobiledevice3 syslog [--udid <serial>]``
+    """
     form = pmd_utils.detect_form_factor(serial)
     if form == "simulator":
         exe = pmd_utils.xcrun_executable()
@@ -34,9 +50,37 @@ def _build_cmd(serial: str, *, level: str, process: str = "") -> list[str]:
         if proc_kw:
             cmd += ["--predicate", f'process CONTAINS "{proc_kw}"']
         return cmd
+
+    eng = (engine or "auto").strip().lower()
+    bid = (bundle_id or "").strip()
+    if eng == "devicectl" or (eng == "auto" and bid):
+        if not bid:
+            raise RuntimeError(
+                "bundle_id is required when using engine='devicectl' for unredacted real-device console logs"
+            )
+        exe = pmd_utils.xcrun_executable()
+        cmd = [
+            exe,
+            "devicectl",
+            "device",
+            "process",
+            "launch",
+            "--device",
+            serial,
+            "--console",
+        ]
+        if terminate_existing:
+            cmd.append("--terminate-existing")
+        cmd.append(bid)
+        if launch_args:
+            cmd.extend(str(a) for a in launch_args)
+        return cmd
+
     # real device (and "unknown" → assume real)
     exe = pmd_utils.pmd_executable()
     cmd = [exe, "syslog"]
+    if serial:
+        cmd += ["--udid", serial]
     if level:
         cmd += ["--level", level]
     return cmd
@@ -50,11 +94,15 @@ def start_log_capture(
     exclude_tags: str = "",
     level: str = "",
     process: str = "",
+    engine: str = "auto",
+    bundle_id: str = "",
+    launch_args: list[str] | None = None,
+    terminate_existing: bool = True,
 ) -> dict:
     """
-    Start background syslog capture to a file.
+    Start background syslog / devicectl console capture to a file.
 
-    Returns {"ok": True, "pid": int, "path": str} or an error envelope.
+    Returns {"ok": True, "pid": int, "path": str, "engine": str} or an error envelope.
     """
     if os.name != "posix":
         return {
@@ -75,13 +123,23 @@ def start_log_capture(
     out = pathlib.Path(output_path)
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
-        cmd = _build_cmd(serial, level=level, process=proc_kw)
+        cmd = _build_cmd(
+            serial,
+            level=level,
+            process=proc_kw,
+            engine=engine,
+            bundle_id=bundle_id,
+            launch_args=launch_args,
+            terminate_existing=terminate_existing,
+        )
     except (RuntimeError, OSError) as exc:
         return {"ok": False, "error": str(exc), "platform": "ios"}
 
     # Build a grep pipeline for tag/exclude/process filtering (best-effort).
     # On simulator, `process` is already filtered natively via `log stream --predicate`.
+    # On devicectl --console, stdout is already scoped to the launched bundle_id.
     is_sim_predicate = "--predicate" in cmd
+    is_devicectl = "devicectl" in cmd
     filters = []
     include = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
     excludes = (
@@ -89,7 +147,7 @@ def start_log_capture(
         if exclude_tags
         else []
     )
-    need_proc_grep = bool(proc_kw and not is_sim_predicate)
+    need_proc_grep = bool(proc_kw and not is_sim_predicate and not is_devicectl)
 
     import re
     from phone_pilot.core.capture_pipeline import start_pipeline
@@ -110,7 +168,12 @@ def start_log_capture(
         return {"ok": False, "error": str(exc), "platform": "ios"}
     _log_captures[output_path] = info
     proc = info["proc"]
-    return {"ok": True, "pid": proc.pid, "path": output_path}
+    resolved_engine = (
+        "devicectl"
+        if is_devicectl
+        else ("simctl" if "simctl" in cmd else "pymobiledevice3")
+    )
+    return {"ok": True, "pid": proc.pid, "path": output_path, "engine": resolved_engine}
 
 
 def stop_log_capture(serial: str, output_path: str) -> dict:

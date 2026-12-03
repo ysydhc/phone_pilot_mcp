@@ -226,6 +226,7 @@ class iOSScreenDriver:
         self._screen_size_cache: Optional[tuple[int, int]] = None
         self._record_proc: Optional[subprocess.Popen] = None
         self._record_path: Optional[str] = None
+        self._record_engine: Optional[str] = None
 
     def screenshot(self) -> bytes:
         """Capture current screen as PNG bytes via WDA."""
@@ -317,11 +318,96 @@ class iOSScreenDriver:
         logger.debug("get_screen_size failed: %s", result)
         return (0, 0)
 
+    @staticmethod
+    def _probe_tcp_endpoint(url: str, timeout_s: float = 0.8) -> bool:
+        """Return True if the TCP host:port of ``url`` accepts connections."""
+        import socket
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port
+        if not port:
+            return False
+        try:
+            with socket.create_connection((host, port), timeout=timeout_s):
+                return True
+        except OSError:
+            return False
+
     def start_screenrecord(self, path: str, **kwargs) -> dict:
-        """Start screen recording. Simulator: simctl recordVideo; real device: not_supported."""
+        """Start screen recording.
+
+        - Simulator: ``xcrun simctl io <udid> recordVideo --force <path>``
+        - Real device: WDA MJPEG stream + ``ffmpeg -f mjpeg -use_wallclock_as_timestamps 1``
+          to H.264 MP4 (supports ``mjpeg_url=...`` and ``skip_probe=True`` kwargs).
+        """
         form = pmd_utils.detect_form_factor(self._serial)
         if form != "simulator":
-            return _err("not_supported", reason="screenrecord_real_device_v1")
+            import shutil
+
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                return _err(
+                    "ffmpeg_not_found",
+                    reason="screenrecord_real_device_requires_ffmpeg",
+                    hint="Install ffmpeg (e.g. `brew install ffmpeg`) to record physical iOS devices via WDA MJPEG.",
+                )
+            mjpeg_url = str(
+                kwargs.get("mjpeg_url") or wda_bridge.wda_mjpeg_url(self._serial)
+            ).strip()
+            if not kwargs.get("skip_probe", False) and not self._probe_tcp_endpoint(
+                mjpeg_url
+            ):
+                return _err(
+                    "wda_mjpeg_unavailable",
+                    mjpeg_url=mjpeg_url,
+                    hint=(
+                        f"WDA MJPEG stream is not reachable at {mjpeg_url}. "
+                        "Forward device port 9100 (e.g. via wda_bridge.ensure_real_device_wda_forward) "
+                        "or pass mjpeg_url=... / PHONE_PILOT_WDA_MJPEG_URL."
+                    ),
+                )
+            try:
+                pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "mjpeg",
+                    "-use_wallclock_as_timestamps",
+                    "1",
+                    "-i",
+                    mjpeg_url,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    path,
+                ]
+                self._record_proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self._record_path = path
+                self._record_engine = "wda_mjpeg_ffmpeg"
+            except Exception as exc:  # noqa: BLE001
+                return _err("screenrecord_start_failed", detail=str(exc))
+            return {
+                "ok": True,
+                "path": path,
+                "engine": "wda_mjpeg_ffmpeg",
+                "mjpeg_url": mjpeg_url,
+            }
 
         try:
             pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -336,16 +422,16 @@ class iOSScreenDriver:
                 cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
             self._record_path = path
+            self._record_engine = "simctl"
         except Exception as exc:  # noqa: BLE001
             return _err("screenrecord_start_failed", detail=str(exc))
         return {"ok": True, "path": path, "engine": "simctl"}
 
     def stop_screenrecord(self) -> dict:
-        """Stop simulator screen recording; tolerate an already-exited process.
+        """Stop screen recording; tolerate an already-exited process.
 
-        `simctl recordVideo` only finalizes (writes the moov atom) the MP4 on
-        SIGINT — SIGTERM/kill leaves a 0-byte/corrupt file. So we interrupt,
-        not terminate.
+        Both `simctl recordVideo` and `ffmpeg` finalize (write the moov atom)
+        on graceful stop (SIGINT / 'q' for ffmpeg); SIGKILL leaves a corrupt MP4.
         """
         import signal
 
@@ -353,7 +439,14 @@ class iOSScreenDriver:
             return _err("no_active_recording")
         path = self._record_path
         proc = self._record_proc
+        engine = self._record_engine or "simctl"
         try:
+            if engine == "wda_mjpeg_ffmpeg" and getattr(proc, "stdin", None) is not None:
+                try:
+                    proc.stdin.write(b"q\n")
+                    proc.stdin.flush()
+                except Exception:
+                    pass
             proc.send_signal(signal.SIGINT)
             try:
                 proc.wait(timeout=10)
@@ -369,7 +462,8 @@ class iOSScreenDriver:
         finally:
             self._record_proc = None
             self._record_path = None
-        return {"ok": True, "path": path, "engine": "simctl"}
+            self._record_engine = None
+        return {"ok": True, "path": path, "engine": engine}
 
 
 # ---------------------------------------------------------------------------
@@ -476,15 +570,56 @@ class iOSUIDriver:
         """Dump UI hierarchy as universal UINode list (in physical pixels)."""
         return automator.wda_source_to_ui_nodes(self._source(), scale=self._get_scale())
 
+    def get_element_full_text(
+        self,
+        resource_id: str = "",
+        class_name: str = "XCUIElementTypeTextView",
+    ) -> str:
+        """Read full untruncated text from a WDA element via `/element/<id>/text`.
+
+        Bypasses WDA's ~512-byte `/source` truncation on long ``UITextView`` fields.
+        """
+
+        def _do(client):
+            return (
+                automator.fetch_element_full_text(
+                    client, resource_id=resource_id, class_name=class_name
+                )
+                or ""
+            )
+
+        res = _wda_call(self._serial, _do)
+        return res if isinstance(res, str) else ""
+
+    def _hydrate_if_truncated(self, elements: list[dict]) -> list[dict]:
+        """Hydrate any matched elements that look truncated by WDA `/source` (~512B)."""
+        if not any(automator.is_possibly_truncated_text(e) for e in elements):
+            return elements
+
+        def _do(client):
+            return automator.hydrate_truncated_elements(elements, client)
+
+        res = _wda_call(self._serial, _do)
+        return res if isinstance(res, list) else elements
+
     def collect_all_texts(self) -> list[str]:
-        """Collect all visible text/label/value from UI tree."""
-        return automator.collect_texts(self._source(), scale=self._get_scale())
+        """Collect all visible text/label/value from UI tree (hydrates truncated TextViews)."""
+        elements = automator.parse_wda_source(self._source(), scale=self._get_scale())
+        elements = self._hydrate_if_truncated(elements)
+        texts: list[str] = []
+        for elem in elements:
+            for key in ("label", "value", "name"):
+                v = elem.get(key)
+                if v and v not in texts:
+                    texts.append(v)
+        return texts
 
     def find_elements(self, selector: dict) -> list[dict]:
         """Find UI elements matching selector. Each result contains center_x/center_y and visibility info."""
         raw_results = automator.find_in_source(
             self._source(), selector, scale=self._get_scale()
         )
+        raw_results = self._hydrate_if_truncated(raw_results)
         return self._enrich_with_visibility(raw_results)
 
     def get_current_activity(self) -> dict:
@@ -1055,6 +1190,28 @@ class iOSDriver:
             exclude_tags=exclude_tags,
             level=level,
             process=process,
+        )
+
+    def start_console_log_capture(
+        self,
+        output_path: str,
+        *,
+        bundle_id: str,
+        tags: str = "",
+        exclude_tags: str = "",
+        launch_args: Optional[list[str]] = None,
+        terminate_existing: bool = True,
+    ) -> dict:
+        """Start unredacted real-device NSLog/stdout capture via ``xcrun devicectl --console``."""
+        return log_capture.start_log_capture(
+            self._device_serial,
+            output_path,
+            tags=tags,
+            exclude_tags=exclude_tags,
+            engine="devicectl",
+            bundle_id=bundle_id,
+            launch_args=launch_args,
+            terminate_existing=terminate_existing,
         )
 
     def stop_log_capture(self, output_path: str) -> dict:

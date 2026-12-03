@@ -146,7 +146,9 @@ class TelemetryScoreEngine:
             if env_path:
                 self.log_path = pathlib.Path(env_path).expanduser().resolve()
             else:
-                self.log_path = pathlib.Path(".recordings/pp_telemetry.jsonl").resolve()
+                from phone_pilot.core.storage import recordings_root
+
+                self.log_path = (recordings_root() / "pp_telemetry.jsonl").resolve()
 
     def record(self, record: ToolExecutionRecord) -> ToolExecutionRecord:
         """追加一条遥测记录至本地存储。"""
