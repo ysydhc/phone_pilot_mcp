@@ -1,6 +1,6 @@
 # PhonePilot 跨平台能力成熟度矩阵（Single Source of Truth）
 
-> **最后核验日期**：`2026-11-30` | **对应版本**：`v0.15.0`  
+> **最后核验日期**：`2026-12-03` | **对应版本**：`v0.16.0`  
 > **治理规则**：本文件是 `phone_pilot` 三端能力状态的**唯一权威事实源**（原 `phone_pilot/FEATURE_MATRIX.md` 已收敛指向本文件）。任何跨平台驱动、MCP 工具或现场复原能力的变更必须同步更新本表。
 
 ---
@@ -34,14 +34,14 @@
 | 设备连接探测与 10s 缓存 | `GA` | `Beta` | `Beta` | `Exp` | `adb devices` / `hdc list targets` / `simctl list` / `pmd3 usbmux list` |
 | `platform="auto"` 自动路由 | `GA` | `Beta` | `Beta` | `Exp` | `_resolve_device_serial` + `PHONE_PILOT_DEVICE_SERIAL` 环境变量优先绑定 |
 | 多 Agent 租约互斥锁 (`DeviceLease`) | `GA` | `GA` | `GA` | `GA` | 宿主机内核级 `fcntl.flock` + PID 存活探测 + TTL 过期自动回收，平台无关 |
-| 单机 UI 服务并发保护 | `GA` | `Beta` | `Beta` | `Exp` | 鸿蒙通过 `HarmonySessionLock` 保护单实例 `uitest`；iOS 通过 `wda_bridge` Session 复用与 2.5s 防重连风暴冷却 |
+| 单机 UI 服务并发保护 | `GA` | `Beta` | `Beta` | `Beta` | 鸿蒙通过 `HarmonySessionLock` 保护单实例 `uitest`；iOS 通过 `wda_bridge` Session 复用、2.5s 防重连风暴冷却、三层目标防串台校验、独立端口转发及 `[SANDBOX_BLOCKED]` Fail-Fast 诊断 |
 | 息屏唤醒与解锁 (`unlock`) | `GA` | `Beta` | `Beta` | `Exp` | 鸿蒙锁屏下系统拦截 AAMS，**Dump UI 前必须先解锁亮屏** |
 
 ### 2. UI 感知、快照缓存与多模态定位
 
 | 能力项 | Android | HarmonyOS | iOS Sim | iOS 真机 | 实现机制与前置边界 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| 原生 UI 树导出 (`dump_ui_nodes`) | `GA` | `Beta` | `Beta` | `Exp` | Android `uiautomator`（支持 `compressed`）；鸿蒙 `uitest dumpLayout`；iOS WDA PageSource 递归剪枝 |
+| 原生 UI 树导出 (`dump_ui_nodes`) | `GA` | `Beta` | `Beta` | `Beta` | Android `uiautomator`（支持 `compressed`）；鸿蒙 `uitest dumpLayout`；iOS WDA PageSource 递归剪枝，并自动识别 `~512B` 长 `UITextView` 截断通过 `/element/<id>/text` 回源补全 |
 | 无 ID 节点虚拟标识 (`synthetic_id`) | `GA` (原生) | `Beta` (合成) | `Beta` (XCUI) | `Exp` (XCUI) | 鸿蒙基于控件类型、深度与兄弟序号合成稳定 `synthetic_id` |
 | 可见比例富化 (`visible_ratio`) | `GA` | `Beta` | `Beta` | `Exp` | `core/geometry.compute_visibility` + iOS DPR (`_get_scale`) 物理像素/逻辑点双向对齐 |
 | 0.5s L1 + 30s L2 双层快照缓存 | `GA` | `GA` | `Beta` | `Exp` | `UISnapshotCache`，任意写操作（`tap`/`swipe`/`launch`）即时触发精准失效 |
@@ -72,8 +72,8 @@
 | 能力项 | Android | HarmonyOS | iOS Sim | iOS 真机 | 实现机制与前置边界 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | 截图与无 WDA 降级截图 | `GA` | `Beta` | `Beta` | `Exp` | iOS 在 WDA 未就绪时自动降级 `simctl io screenshot` / `pmd3` 并校验非空字节 |
-| 屏幕录制 (`start/stop_recording`) | `GA` | `Beta` | `Beta` | `N/S` | Android 支持 **170s 自动循环分段 + `ffmpeg` 无损拼接**突破 180s 限制；iOS 真机返回 `not_supported` |
-| 日志捕获与序列断言 (`logcat_*`) | `GA` | `Beta` (`hilog`) | `Beta` (`simctl`) | `Exp` (`pmd3`) | iOS 不支持 `clear_log`（请用 `logcat_mark` + `logcat_since` 时间点切片） |
+| 屏幕录制 (`start/stop_recording`) | `GA` | `Beta` | `Beta` | `Beta` | Android 支持 **170s 自动循环分段 + `ffmpeg` 无损拼接**突破 180s 限制；iOS 真机支持 WDA MJPEG 流 + `ffmpeg` 实时 H.264 录屏 |
+| 日志捕获与序列断言 (`logcat_*`) | `GA` | `Beta` (`hilog`) | `Beta` (`simctl`) | `Beta` (`devicectl`/`pmd3`) | iOS 真机支持 `xcrun devicectl --console` 无 `<private>` 脱敏实时 `NSLog` 与 `pmd3 syslog --udid` 精确绑定；不支持 `clear_log`（请用 `logcat_mark` + `logcat_since` 时间点切片） |
 | 双端口本地 `MockServer`（含序列响应） | `GA` | `Beta` | `Beta` | `Exp` | 控制面与数据面隔离；支持 `responses` 顺序响应、`seq_group` 共享计数、POST Body 捕获与 `/media/*` HTTP Range |
 | Mock 反向代理隧道 (`ReverseManager`) | `GA` (`adb reverse`) | `Beta` (`hdc rport`) | `GA` (共享 localhost) | `Exp` (`IProxyManager`) | 鸿蒙采用 `hdc rport` 建连 + `hdc fport rm` 释放；iOS 模拟器直连 `127.0.0.1` 免转发 |
 | 内存分析 (`meminfo` / `hprof` 泄漏检测) | `GA` | `Beta` (`hidumper`) | `N/S` | `N/S` | Android 完整支持 `meminfo` + `.hprof` Activity 泄漏检测；鸿蒙支持 `hidumper --mem` PSS/ArkTS 堆快照 |
