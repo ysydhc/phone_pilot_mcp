@@ -29,20 +29,58 @@ def ensure_abs(path: str) -> pathlib.Path:
     return pathlib.Path(path).expanduser().resolve()
 
 
+def _find_external_git_repo_root(
+    cwd: pathlib.Path, own_repo_root: pathlib.Path
+) -> Optional[pathlib.Path]:
+    """Return the enclosing Git repo root if ``cwd`` is inside a repo other than phone_pilot."""
+    if os.getenv("PHONE_PILOT_ALLOW_REPO_RECORDINGS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return None
+    if cwd == own_repo_root or own_repo_root in cwd.parents:
+        return None
+    for candidate in (cwd, *cwd.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _external_repo_recordings_dir(repo_root: pathlib.Path) -> pathlib.Path:
+    """Resolve an out-of-repo `.recordings` path for an external Git repository."""
+    repo_name = safe_name(repo_root.name) or "external_repo"
+    doc_root = (os.getenv("AGENT_DOC_ROOT") or "").strip()
+    if doc_root:
+        return ensure_abs(str(pathlib.Path(doc_root) / repo_name / ".recordings"))
+    cache_home = (os.getenv("XDG_CACHE_HOME") or "").strip()
+    base = pathlib.Path(cache_home) if cache_home else (pathlib.Path.home() / ".cache")
+    return ensure_abs(str(base / "phone_pilot" / repo_name / ".recordings"))
+
+
 def recordings_root(out_dir: Optional[str] = None) -> pathlib.Path:
     """
     Resolve the recordings root directory.
 
     Rules:
-    - If PHONE_PILOT_CACHE_DIR is set, use <CACHE_DIR>/.recordings
     - If out_dir is provided and not a default .recordings path, use it as-is
-    - If running inside this repo, default to <repo_root>/.recordings
-    - If running from an external project, default to <cwd>/.recordings
+    - If PHONE_PILOT_RECORDINGS_DIR is set, use it directly
+    - If PHONE_PILOT_CACHE_DIR is set, use <CACHE_DIR>/.recordings
+    - If running inside the phone_pilot repo itself, default to <repo_root>/.recordings
+    - If running inside an external Git repository (e.g. a protected business repo),
+      isolate artifacts outside the repo under $AGENT_DOC_ROOT/<repo>/.recordings or
+      ~/.cache/phone_pilot/<repo>/.recordings to avoid dirtying git working trees
+      (override with PHONE_PILOT_ALLOW_REPO_RECORDINGS=1 or explicit out_dir)
+    - Otherwise (plain/temp directory), default to <cwd>/.recordings
     """
     if out_dir:
         od = str(out_dir).strip()
         if od and od not in ("./.recordings", ".recordings"):
             return ensure_abs(od)
+
+    env_rec = (os.getenv("PHONE_PILOT_RECORDINGS_DIR") or "").strip()
+    if env_rec:
+        return ensure_abs(env_rec)
 
     env_root = os.getenv("PHONE_PILOT_CACHE_DIR")
     if env_root:
@@ -52,6 +90,10 @@ def recordings_root(out_dir: Optional[str] = None) -> pathlib.Path:
     cwd = pathlib.Path(os.getcwd()).resolve()
     if repo_root in cwd.parents or cwd == repo_root:
         return (repo_root / ".recordings").resolve()
+
+    ext_repo = _find_external_git_repo_root(cwd, repo_root)
+    if ext_repo is not None:
+        return _external_repo_recordings_dir(ext_repo)
 
     return (cwd / ".recordings").resolve()
 

@@ -127,13 +127,62 @@ class TestGetScreenSize:
 
 
 class TestScreenrecord:
-    def test_start_real_device_not_supported(self):
-        with patch(
-            "phone_pilot.ios.driver.pmd_utils.detect_form_factor", return_value="real"
+    def test_start_real_device_mjpeg_ffmpeg_success(self, tmp_path):
+        out = str(tmp_path / "real_rec.mp4")
+        fake_proc = MagicMock()
+        with (
+            patch(
+                "phone_pilot.ios.driver.pmd_utils.detect_form_factor",
+                return_value="real",
+            ),
+            patch("shutil.which", return_value="/opt/homebrew/bin/ffmpeg"),
+            patch.object(
+                iOSScreenDriver, "_probe_tcp_endpoint", return_value=True
+            ),
+            patch(
+                "phone_pilot.ios.wda_bridge.wda_mjpeg_url",
+                return_value="http://127.0.0.1:9200",
+            ),
+            patch("subprocess.Popen", return_value=fake_proc) as popen,
+        ):
+            drv = iOSScreenDriver(SERIAL)
+            res = drv.start_screenrecord(out)
+        assert res["ok"] is True
+        assert res["engine"] == "wda_mjpeg_ffmpeg"
+        assert res["mjpeg_url"] == "http://127.0.0.1:9200"
+        cmd = popen.call_args.args[0]
+        assert "-f" in cmd and "mjpeg" in cmd
+        assert "-use_wallclock_as_timestamps" in cmd
+        assert "http://127.0.0.1:9200" in cmd
+
+    def test_start_real_device_missing_ffmpeg_returns_error(self):
+        with (
+            patch(
+                "phone_pilot.ios.driver.pmd_utils.detect_form_factor",
+                return_value="real",
+            ),
+            patch("shutil.which", return_value=None),
         ):
             res = iOSScreenDriver(SERIAL).start_screenrecord("/tmp/x.mp4")
         assert res["ok"] is False
-        assert res["error"] == "not_supported"
+        assert res["error"] == "ffmpeg_not_found"
+
+    def test_start_real_device_unreachable_mjpeg_returns_error(self):
+        with (
+            patch(
+                "phone_pilot.ios.driver.pmd_utils.detect_form_factor",
+                return_value="real",
+            ),
+            patch("shutil.which", return_value="/usr/local/bin/ffmpeg"),
+            patch.object(
+                iOSScreenDriver, "_probe_tcp_endpoint", return_value=False
+            ),
+        ):
+            res = iOSScreenDriver(SERIAL).start_screenrecord(
+                "/tmp/x.mp4", mjpeg_url="http://127.0.0.1:9200"
+            )
+        assert res["ok"] is False
+        assert res["error"] == "wda_mjpeg_unavailable"
 
     def test_start_simulator_spawns_process(self):
         fake_proc = MagicMock()

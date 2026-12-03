@@ -19,12 +19,17 @@ Error codes (FROZEN, Plan §1.2):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
+import shutil
+import socket
+import subprocess
 import time
 from typing import Optional
+from urllib.parse import urlparse
 
 from phone_pilot.ios.pmd import runner as pmd_runner
 from phone_pilot.ios.pmd import utils as pmd_utils
@@ -78,6 +83,8 @@ _WdaClient = None
 _cache: dict[str, object] = {}
 _failed_serials: _CooldownSet = _CooldownSet()
 _serial_urls: dict[str, str] = {}
+_serial_mjpeg_urls: dict[str, str] = {}
+_forward_procs: dict[str, list[subprocess.Popen]] = {}
 
 # Negative cache for simulator WDA runner installation check (30s TTL)
 _WDA_RUNNER_ABSENT_TTL_S: float = 30.0
@@ -133,14 +140,31 @@ def set_wda_url(serial: str, url: str) -> None:
         _serial_urls[serial] = _normalize_wda_endpoint(url)
 
 
-def _lookup_env_serial_url(serial: str) -> Optional[str]:
-    """Resolve per-serial WDA URL from environment variables if configured."""
-    norm_key = f"PHONE_PILOT_WDA_URL_{serial.upper().replace('-', '_')}"
-    exact_key = f"PHONE_PILOT_WDA_URL_{serial}"
+def set_wda_mjpeg_url(serial: str, url: str) -> None:
+    """Register or clear a dedicated WDA MJPEG stream URL/port for a device serial."""
+    if not serial:
+        return
+    if not url or not url.strip():
+        _serial_mjpeg_urls.pop(serial, None)
+    else:
+        _serial_mjpeg_urls[serial] = _normalize_wda_endpoint(url)
+
+
+def _lookup_env_serial_var(serial: str, prefix: str) -> Optional[str]:
+    norm_key = f"{prefix}_{serial.upper().replace('-', '_')}"
+    exact_key = f"{prefix}_{serial}"
     for key in (exact_key, norm_key):
         val = (os.environ.get(key) or "").strip()
         if val:
             return _normalize_wda_endpoint(val)
+    return None
+
+
+def _lookup_env_serial_url(serial: str) -> Optional[str]:
+    """Resolve per-serial WDA URL from environment variables if configured."""
+    direct = _lookup_env_serial_var(serial, "PHONE_PILOT_WDA_URL")
+    if direct:
+        return direct
 
     for map_var in ("PHONE_PILOT_WDA_URLS", "PHONE_PILOT_WDA_PORTS"):
         raw_map = (os.environ.get(map_var) or "").strip()
@@ -183,34 +207,280 @@ def wda_base_url(serial: Optional[str] = None) -> str:
     )
 
 
-def _verify_client_serial(client: object, serial: str) -> None:
+def wda_mjpeg_url(serial: Optional[str] = None) -> str:
     """
-    Verify that the connected WDA instance belongs to ``serial`` when the client
-    exposes device UDID in ``status()``. No-op if status is unavailable or omits UDID.
+    Resolve the WDA MJPEG streaming endpoint for ``serial``.
+
+    Resolution order:
+      1. Programmatic mapping via ``set_wda_mjpeg_url(serial, url)``
+      2. ``PHONE_PILOT_WDA_MJPEG_URL_<SERIAL>``
+      3. ``PHONE_PILOT_WDA_MJPEG_URL`` environment variable
+      4. Derived from ``wda_base_url(serial)`` port + 1000 (e.g. 8100 → 9100, 8200 → 9200)
+    """
+    if serial:
+        if serial in _serial_mjpeg_urls:
+            return _serial_mjpeg_urls[serial]
+        env_serial = _lookup_env_serial_var(serial, "PHONE_PILOT_WDA_MJPEG_URL")
+        if env_serial:
+            return env_serial
+    env_global = (os.environ.get("PHONE_PILOT_WDA_MJPEG_URL") or "").strip()
+    if env_global:
+        return _normalize_wda_endpoint(env_global)
+
+    base = wda_base_url(serial)
+    parsed = urlparse(base)
+    host = parsed.hostname or "127.0.0.1"
+    wda_port = parsed.port or 8100
+    mjpeg_port = wda_port + 1000 if wda_port < 64535 else 9100
+    return f"http://{host}:{mjpeg_port}"
+
+
+def _is_loopback_port_free(port: int) -> bool:
+    """Best-effort check whether ``127.0.0.1:<port>`` is available to bind."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", port))
+            return True
+    except OSError:
+        return False
+
+
+def allocate_wda_port(
+    serial: str,
+    *,
+    base_port: int = 8200,
+    span: int = 100,
+    check_free: bool = True,
+) -> int:
+    """
+    Allocate a deterministic, non-8100 loopback port for ``serial`` so physical
+    devices or secondary simulators never collide with default port 8100.
+    """
+    digest = int(hashlib.sha256((serial or "default").encode("utf-8")).hexdigest()[:8], 16)
+    start_offset = digest % max(1, span)
+    for step in range(max(1, span)):
+        port = base_port + ((start_offset + step) % max(1, span))
+        if not check_free or _is_loopback_port_free(port):
+            return port
+    return base_port + start_offset
+
+
+def stop_wda_forward(serial: str) -> None:
+    """Terminate any managed USB port-forwarding subprocesses for ``serial``."""
+    procs = _forward_procs.pop(serial, [])
+    for proc in procs:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def ensure_real_device_wda_forward(
+    serial: str,
+    *,
+    wda_port: Optional[int] = None,
+    mjpeg_port: Optional[int] = None,
+    device_wda_port: int = 8100,
+    device_mjpeg_port: int = 9100,
+) -> dict:
+    """
+    Ensure USB port forwarding for a physical iOS device (WDA + MJPEG) on
+    isolated non-8100 host ports, and register them via ``set_wda_url`` /
+    ``set_wda_mjpeg_url``.
+    """
+    if not serial:
+        return {"ok": False, "error": "serial_required"}
+
+    existing = _forward_procs.get(serial)
+    if existing and all(p.poll() is None for p in existing):
+        return {
+            "ok": True,
+            "reused": True,
+            "wda_url": wda_base_url(serial),
+            "mjpeg_url": wda_mjpeg_url(serial),
+        }
+
+    stop_wda_forward(serial)
+
+    local_wda = wda_port or allocate_wda_port(serial, base_port=8200, span=100)
+    local_mjpeg = mjpeg_port or (local_wda + 1000)
+
+    iproxy = shutil.which("iproxy")
+    pmd_exe: Optional[str] = None
+    try:
+        pmd_exe = pmd_utils.pmd_executable()
+    except Exception:
+        pmd_exe = None
+
+    def _build_fwd_cmd(local_p: int, remote_p: int) -> Optional[list[str]]:
+        if pmd_exe:
+            return [pmd_exe, "usbmux", "forward", "--udid", serial, str(local_p), str(remote_p)]
+        if iproxy:
+            return [iproxy, "-u", serial, f"{local_p}:{remote_p}"]
+        return None
+
+    wda_cmd = _build_fwd_cmd(local_wda, device_wda_port)
+    mjpeg_cmd = _build_fwd_cmd(local_mjpeg, device_mjpeg_port)
+    if not wda_cmd or not mjpeg_cmd:
+        return {
+            "ok": False,
+            "error": "forwarder_unavailable",
+            "hint": "Neither pymobiledevice3 nor iproxy is installed on PATH.",
+        }
+
+    procs: list[subprocess.Popen] = []
+    try:
+        for cmd in (wda_cmd, mjpeg_cmd):
+            procs.append(
+                subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            )
+    except Exception as exc:
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        return {"ok": False, "error": "forward_start_failed", "detail": str(exc)}
+
+    _forward_procs[serial] = procs
+    wda_url = f"http://127.0.0.1:{local_wda}"
+    mjpeg_url = f"http://127.0.0.1:{local_mjpeg}"
+    set_wda_url(serial, wda_url)
+    set_wda_mjpeg_url(serial, mjpeg_url)
+    return {
+        "ok": True,
+        "reused": False,
+        "wda_url": wda_url,
+        "mjpeg_url": mjpeg_url,
+        "engine": "pymobiledevice3" if pmd_exe else "iproxy",
+    }
+
+
+_CORESIM_UDID_RE = re.compile(
+    r"/CoreSimulator/Devices/([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})/"
+)
+
+
+def _detect_simulator_wda_owner_udid(base_url: str) -> Optional[str]:
+    """
+    Best-effort macOS inspection of which CoreSimulator UDID owns the process
+    listening on loopback ``base_url``. Returns None if undetectable.
+    """
+    try:
+        parsed = urlparse(base_url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if host not in ("127.0.0.1", "localhost") or not port:
+            return None
+        lsof_proc = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if lsof_proc.returncode != 0 or not (lsof_proc.stdout or "").strip():
+            return None
+        pids = [p.strip() for p in lsof_proc.stdout.splitlines() if p.strip().isdigit()]
+        if not pids:
+            return None
+        ps_proc = subprocess.run(
+            ["ps", "-p", ",".join(pids), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        match = _CORESIM_UDID_RE.search(ps_proc.stdout or "")
+        if match:
+            return match.group(1)
+    except Exception:
+        return None
+    return None
+
+
+def _verify_client_serial(
+    client: object, serial: str, *, base_url: Optional[str] = None
+) -> None:
+    """
+    Verify that the connected WDA instance belongs to ``serial`` across 3 layers:
+      1. Explicit UDID in ``status()`` (``udid`` / ``ios.udid``).
+      2. Form-factor cross-check: ``ios.simulatorVersion`` vs ``detect_form_factor(serial)``
+         (catches real device serial accidentally hitting simulator WDA on 8100, or vice versa).
+      3. Host-side simulator port owner check: when targeting a simulator, verifies the
+         process listening on loopback ``base_url`` is not inside another simulator's
+         ``/CoreSimulator/Devices/<OTHER_UDID>/`` container.
     """
     if not serial:
         return
     status_fn = getattr(client, "status", None)
-    if not callable(status_fn):
-        return
-    try:
-        info = status_fn()
-    except Exception:
-        return
-    if not isinstance(info, dict):
-        return
-    ios_info = info.get("ios")
-    actual_udid = info.get("udid") or (
-        ios_info.get("udid") if isinstance(ios_info, dict) else None
-    )
-    if (
-        isinstance(actual_udid, str)
-        and actual_udid.strip()
-        and actual_udid.strip().lower() != serial.strip().lower()
-    ):
-        raise RuntimeError(
-            f"WDA target mismatch: expected [{serial}], got [{actual_udid.strip()}]"
+    info = None
+    if callable(status_fn):
+        try:
+            info = status_fn()
+        except Exception:
+            info = None
+
+    if isinstance(info, dict):
+        ios_info = info.get("ios")
+        actual_udid = info.get("udid") or (
+            ios_info.get("udid") if isinstance(ios_info, dict) else None
         )
+        if (
+            isinstance(actual_udid, str)
+            and actual_udid.strip()
+            and actual_udid.strip().lower() != serial.strip().lower()
+        ):
+            raise RuntimeError(
+                f"WDA target mismatch: expected [{serial}], got [{actual_udid.strip()}]"
+            )
+
+        # Layer 2: form-factor cross-check (real vs simulator)
+        if isinstance(ios_info, dict):
+            sim_ver = ios_info.get("simulatorVersion")
+            has_sim_ver = isinstance(sim_ver, str) and bool(sim_ver.strip())
+            try:
+                expected_form = pmd_utils.detect_form_factor(serial)
+            except Exception:
+                expected_form = "unknown"
+            if expected_form == "real" and has_sim_ver:
+                raise RuntimeError(
+                    f"WDA target mismatch: expected real device [{serial}], "
+                    f"but WDA endpoint ({base_url or wda_base_url(serial)}) is bound to a simulator "
+                    f"(simulatorVersion={sim_ver}). Use set_wda_url() or ensure_real_device_wda_forward() "
+                    "to isolate the real device on a dedicated port (e.g. 8200)."
+                )
+            os_info = info.get("os")
+            has_os_ver = isinstance(os_info, dict) and bool(os_info.get("version"))
+            if expected_form == "simulator" and not has_sim_ver and has_os_ver:
+                raise RuntimeError(
+                    f"WDA target mismatch: expected simulator [{serial}], "
+                    f"but WDA endpoint ({base_url or wda_base_url(serial)}) is bound to a physical device."
+                )
+
+    # Layer 3: multi-simulator loopback port owner check
+    url_to_check = base_url or wda_base_url(serial)
+    try:
+        expected_form_l3 = pmd_utils.detect_form_factor(serial)
+    except Exception:
+        expected_form_l3 = "unknown"
+    if expected_form_l3 == "simulator" and url_to_check:
+        owner_udid = _detect_simulator_wda_owner_udid(url_to_check)
+        if owner_udid and owner_udid.strip().lower() != serial.strip().lower():
+            raise RuntimeError(
+                f"WDA target mismatch: endpoint ({url_to_check}) is owned by simulator "
+                f"[{owner_udid}], expected [{serial}]. Set PHONE_PILOT_WDA_URL_{serial.upper().replace('-', '_')} "
+                "or restart WDA on the target simulator."
+            )
 
 
 def _try_launch_simulator_wda(serial: str) -> bool:
@@ -273,8 +543,9 @@ def _connect_client(serial: str):
     Connects to the loopback-forwarded WDA HTTP server (ADR-9).
     """
     _ensure_wda_class()
-    client = _WdaClient(wda_base_url(serial))  # type: ignore[misc]
-    _verify_client_serial(client, serial)
+    base_url = wda_base_url(serial)
+    client = _WdaClient(base_url)  # type: ignore[misc]
+    _verify_client_serial(client, serial, base_url=base_url)
     return client
 
 
@@ -316,8 +587,11 @@ def get_wda(serial: str):
         raise
     except Exception as exc:
         _failed_serials.add(serial)
+        err_text = str(exc)
+        if pmd_runner.is_sandbox_blocked(err_text) and "[SANDBOX_BLOCKED]" not in err_text:
+            err_text = f"{err_text}\n{pmd_runner.SANDBOX_HINT}"
         raise RuntimeError(
-            f"Failed to initialize WDA for device [{serial}]: {exc}"
+            f"Failed to initialize WDA for device [{serial}]: {err_text}"
         ) from exc
 
 
@@ -338,9 +612,11 @@ def is_wda_available(serial: str) -> bool:
 
 
 def release_all() -> None:
-    """Release all cached WDA client instances."""
+    """Release all cached WDA client instances and stop managed port forwarders."""
     for serial in list(_cache):
         reset_wda(serial)
+    for serial in list(_forward_procs):
+        stop_wda_forward(serial)
     _failed_serials.clear()
     _wda_runner_absent_until.clear()
 
@@ -402,6 +678,16 @@ def with_reconnect(serial: str, fn):
         client = get_wda(serial)
         return fn(client)
     except Exception as exc:
+        if pmd_runner.is_sandbox_blocked(f"{type(exc).__name__}: {exc}"):
+            _failed_serials.add(serial)
+            return {
+                "ok": False,
+                "error": "wda_connection_refused",
+                "sandbox_blocked": True,
+                "hint": pmd_runner.SANDBOX_HINT,
+                "detail": str(exc),
+                "device_serial": serial,
+            }
         first_code = _classify_error(exc)
         logger.debug(
             "WDA call failed for [%s] (%s); probing tunnel before reconnect",
@@ -431,12 +717,16 @@ def with_reconnect(serial: str, fn):
     except Exception as exc2:
         code = _classify_error(exc2)
         _failed_serials.add(serial)
-        return {
+        res = {
             "ok": False,
             "error": code,
             "detail": str(exc2),
             "device_serial": serial,
         }
+        if pmd_runner.is_sandbox_blocked(f"{type(exc2).__name__}: {exc2}"):
+            res["sandbox_blocked"] = True
+            res["hint"] = pmd_runner.SANDBOX_HINT
+        return res
 
 
 __all__ = [
@@ -448,9 +738,15 @@ __all__ = [
     "probe_tunnel",
     "wda_base_url",
     "set_wda_url",
+    "wda_mjpeg_url",
+    "set_wda_mjpeg_url",
+    "allocate_wda_port",
+    "ensure_real_device_wda_forward",
+    "stop_wda_forward",
     "clear_wda_runner_cache",
     "_ensure_wda_class",
     "_connect_client",
     "_classify_error",
     "_try_launch_simulator_wda",
+    "_detect_simulator_wda_owner_udid",
 ]

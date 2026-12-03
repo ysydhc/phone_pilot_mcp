@@ -454,6 +454,133 @@ def extract_window_stack(
     return windows
 
 
+_WDA_SOURCE_TRUNCATION_BYTES = 500
+_TEXT_CONTAINER_TYPES = frozenset(
+    {
+        "TextView",
+        "XCUIElementTypeTextView",
+        "TextField",
+        "XCUIElementTypeTextField",
+        "StaticText",
+        "XCUIElementTypeStaticText",
+    }
+)
+
+
+def is_possibly_truncated_text(
+    elem: dict, *, threshold_bytes: int = _WDA_SOURCE_TRUNCATION_BYTES
+) -> bool:
+    """Return True if a WDA `/source` element value/label is likely truncated (~512B cap)."""
+    node_type = str(elem.get("type") or "")
+    if node_type and node_type not in _TEXT_CONTAINER_TYPES:
+        return False
+    val = str(elem.get("value") or "")
+    lbl = str(elem.get("label") or "")
+    longest = val if len(val.encode("utf-8")) >= len(lbl.encode("utf-8")) else lbl
+    return len(longest.encode("utf-8")) >= threshold_bytes
+
+
+def fetch_element_full_text(
+    client: object,
+    *,
+    resource_id: str = "",
+    class_name: str = "",
+    timeout_s: float = 2.0,
+) -> Optional[str]:
+    """Read full untruncated text from a WDA element via `/element/<id>/text` or `/attribute/value`.
+
+    Bypasses WebDriverAgent's ~512-byte `/source` truncation on ``XCUIElementTypeTextView``
+    (e.g. long JSON payloads in debug editors).
+    """
+    if client is None or (not resource_id and not class_name):
+        return None
+
+    # Strategy 1: direct WDA HTTP session element query (most reliable across facebook-wda versions)
+    http_client = getattr(client, "http", None)
+    session_id = getattr(client, "session_id", None)
+    if http_client is not None and callable(getattr(http_client, "post", None)) and callable(
+        getattr(http_client, "get", None)
+    ):
+        try:
+            if not session_id and callable(getattr(client, "session", None)):
+                sess = client.session()
+                session_id = getattr(sess, "session_id", None) or getattr(sess, "id", None)
+            if session_id:
+                using = "accessibility id" if resource_id else "class name"
+                value = resource_id if resource_id else _ensure_xcui_prefix(class_name)
+                resp = http_client.post(
+                    f"/session/{session_id}/element",
+                    data={"using": using, "value": value},
+                )
+                elem_info = resp.get("value") if isinstance(resp, dict) else None
+                elem_id = None
+                if isinstance(elem_info, dict):
+                    elem_id = elem_info.get("ELEMENT") or elem_info.get(
+                        "element-6066-11e4-a52e-4f735466cecf"
+                    )
+                if elem_id:
+                    for suffix in ("text", "attribute/value"):
+                        t_resp = http_client.get(
+                            f"/session/{session_id}/element/{elem_id}/{suffix}"
+                        )
+                        t_val = t_resp.get("value") if isinstance(t_resp, dict) else t_resp
+                        if isinstance(t_val, str) and t_val:
+                            return t_val
+        except Exception:
+            pass
+
+    # Strategy 2: facebook-wda callable selector API: client(name=...) / client(className=...)
+    if callable(client):
+        try:
+            selector_kwargs: dict[str, str] = {}
+            if resource_id:
+                selector_kwargs["name"] = resource_id
+            if class_name:
+                selector_kwargs["className"] = _ensure_xcui_prefix(class_name)
+            sel = client(**selector_kwargs)
+            get_fn = getattr(sel, "get", None)
+            el = get_fn(timeout=timeout_s) if callable(get_fn) else sel
+            if el is not None:
+                for attr in ("text", "value"):
+                    raw = getattr(el, attr, None)
+                    if callable(raw):
+                        raw = raw()
+                    if isinstance(raw, str) and raw:
+                        return raw
+        except Exception:
+            pass
+
+    return None
+
+
+def hydrate_truncated_elements(
+    elements: list[dict],
+    client: object,
+    *,
+    threshold_bytes: int = _WDA_SOURCE_TRUNCATION_BYTES,
+) -> list[dict]:
+    """Hydrate elements whose `/source` text appears truncated using `/element/<id>/text`."""
+    if not elements or client is None:
+        return elements
+    for elem in elements:
+        if not is_possibly_truncated_text(elem, threshold_bytes=threshold_bytes):
+            continue
+        rid = str(elem.get("name") or "").strip()
+        cls = str(elem.get("type") or "").strip()
+        if not rid and cls not in ("XCUIElementTypeTextView", "TextView"):
+            continue
+        full_text = fetch_element_full_text(
+            client, resource_id=rid, class_name=cls if not rid else ""
+        )
+        if full_text and len(full_text) > len(str(elem.get("value") or "")):
+            elem["value"] = full_text
+            if not elem.get("label"):
+                elem["text_hydrated"] = True
+            else:
+                elem["text_hydrated"] = True
+    return elements
+
+
 __all__ = [
     "parse_wda_source",
     "wda_node_to_universal",
@@ -464,4 +591,7 @@ __all__ = [
     "selector_to_wda_predicate",
     "extract_keyboard_state",
     "extract_window_stack",
+    "is_possibly_truncated_text",
+    "fetch_element_full_text",
+    "hydrate_truncated_elements",
 ]

@@ -125,16 +125,30 @@ def run_recordings_root(recordings_dir: Optional[str] = None) -> pathlib.Path:
     """Resolve the .recordings root for run artifacts.
 
     Priority:
-    1. Explicit ``recordings_dir`` parameter
+    1. Explicit ``recordings_dir`` parameter (when not the generic ``./.recordings`` default)
     2. ``PHONE_PILOT_RECORDINGS_DIR`` environment variable
-    3. ``<cwd>/.recordings``
+    3. External Git repo isolation (avoids polluting protected business repos with ``.recordings/``)
+    4. ``<cwd>/.recordings``
     """
     if recordings_dir:
-        return normalize_trusted_aliases(recordings_dir)
-    env = os.getenv("PHONE_PILOT_RECORDINGS_DIR")
+        rd = str(recordings_dir).strip()
+        if rd and rd not in ("./.recordings", ".recordings"):
+            return normalize_trusted_aliases(rd)
+    env = (os.getenv("PHONE_PILOT_RECORDINGS_DIR") or "").strip()
     if env:
         return normalize_trusted_aliases(env)
-    return normalize_trusted_aliases(pathlib.Path.cwd() / ".recordings")
+
+    from phone_pilot.core.storage import (
+        _external_repo_recordings_dir,
+        _find_external_git_repo_root,
+    )
+
+    own_repo = pathlib.Path(__file__).resolve().parents[2]
+    cwd = pathlib.Path.cwd().resolve()
+    ext_repo = _find_external_git_repo_root(cwd, own_repo)
+    if ext_repo is not None:
+        return normalize_trusted_aliases(_external_repo_recordings_dir(ext_repo))
+    return normalize_trusted_aliases(cwd / ".recordings")
 
 
 # ---------------------------------------------------------------------------

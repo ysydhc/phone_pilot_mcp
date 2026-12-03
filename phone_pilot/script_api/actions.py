@@ -13,6 +13,12 @@ from typing import Optional
 from phone_pilot.core.ui import UIElement
 from phone_pilot.core.log import _log as _runner_log
 from phone_pilot.core import ui_snapshot_cache
+from phone_pilot.core.storage import recordings_root
+
+
+def _fallback_recordings_root(ctx: ScriptContext) -> pathlib.Path:
+    """Resolve fallback recordings directory safely without dirtying external Git repos."""
+    return recordings_root(getattr(ctx, "recordings_dir", None) or ctx.out_dir)
 
 from .context import ScriptContext
 from ._helpers import (
@@ -161,10 +167,7 @@ def screenshot(ctx: ScriptContext, name: str) -> dict:
     if session and session.run_dir:
         screenshots_dir = session.run_dir / "screenshots"
     else:
-        screenshots_dir = (
-            pathlib.Path(ctx.out_dir or "./.recordings").expanduser().resolve()
-            / "screenshots"
-        )
+        screenshots_dir = _fallback_recordings_root(ctx) / "screenshots"
     screenshots_dir.mkdir(parents=True, exist_ok=True)
     path = screenshots_dir / f"{name}.png"
     png_data = ctx.driver.screen.screenshot()
@@ -204,10 +207,7 @@ def screenshot_annotated(ctx: ScriptContext, name: str) -> dict:
     if session and session.run_dir:
         screenshots_dir = session.run_dir / "screenshots"
     else:
-        screenshots_dir = (
-            pathlib.Path(ctx.out_dir or "./.recordings").expanduser().resolve()
-            / "screenshots"
-        )
+        screenshots_dir = _fallback_recordings_root(ctx) / "screenshots"
     screenshots_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Screenshot
@@ -950,10 +950,7 @@ def mem_snapshot(
     if session:
         save_dir = session.meminfo_dir
     else:
-        save_dir = (
-            pathlib.Path(ctx.out_dir or "./.recordings").expanduser().resolve()
-            / "meminfo"
-        )
+        save_dir = _fallback_recordings_root(ctx) / "meminfo"
     save_dir.mkdir(parents=True, exist_ok=True)
 
     import json
@@ -991,10 +988,7 @@ def mem_diff(
     if session:
         mem_dir = session.meminfo_dir
     else:
-        mem_dir = (
-            pathlib.Path(ctx.out_dir or "./.recordings").expanduser().resolve()
-            / "meminfo"
-        )
+        mem_dir = _fallback_recordings_root(ctx) / "meminfo"
 
     before_path = mem_dir / f"{before_name}.json"
     after_path = mem_dir / f"{after_name}.json"
@@ -1054,10 +1048,7 @@ def mem_check_leak(ctx: ScriptContext, *, package: Optional[str] = None) -> dict
     if session:
         hprof_dir = str(session.meminfo_dir)
     else:
-        hprof_dir = str(
-            pathlib.Path(ctx.out_dir or "./.recordings").expanduser().resolve()
-            / "meminfo"
-        )
+        hprof_dir = str(_fallback_recordings_root(ctx) / "meminfo")
 
     from phone_pilot.memory_analyze.meminfo import (
         check_activity_leak,
@@ -1149,7 +1140,7 @@ def dump_hprof_snapshot(
         out_dir = str(session.meminfo_dir)
         hprof_subdir = ""
     else:
-        out_dir = ctx.out_dir or "./.recordings"
+        out_dir = str(_fallback_recordings_root(ctx))
         hprof_subdir = "hprof"
 
     from phone_pilot.memory_analyze.dumper import dump_hprof

@@ -886,10 +886,10 @@ def run_script(fn: Callable[[], int], *, ctx: Optional[ScriptContext] = None) ->
             res = fn()
         if isinstance(res, dict):
             code = 0 if res.get("ok", True) else 1
-        elif isinstance(res, int):
-            code = res
         elif isinstance(res, bool):
             code = 0 if res else 1
+        elif isinstance(res, int):
+            code = res
         else:
             code = 0
     except RetryExhausted as exc:
