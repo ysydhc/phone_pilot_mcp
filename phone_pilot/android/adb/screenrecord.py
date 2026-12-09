@@ -66,7 +66,12 @@ def _pull_file(
     local_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = adb_prefix(device_serial) + ["pull", remote_path, str(local_path)]
     proc = subprocess.run(
-        cmd, check=False, text=True, capture_output=True, stdin=subprocess.DEVNULL
+        cmd,
+        check=False,
+        text=True,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
     )
     size = None
     try:
@@ -90,7 +95,12 @@ def _rm_remote(device_serial: Optional[str], remote_path: str) -> dict:
     """Remove a remote file and return execution metadata."""
     cmd = adb_prefix(device_serial) + ["shell", "rm", "-f", remote_path]
     proc = subprocess.run(
-        cmd, check=False, text=True, capture_output=True, stdin=subprocess.DEVNULL
+        cmd,
+        check=False,
+        text=True,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=15,
     )
     return {
         "ok": proc.returncode == 0,
@@ -219,8 +229,12 @@ class WorkflowScreenRecorder:
         size: Optional[str] = None,
         segment_time_limit_s: int = 170,
         remote_dir: str = "/sdcard/Download",
+        max_duration_s: Optional[float] = None,
+        max_segments: Optional[int] = None,
     ) -> None:
         """Initialize workflow recorder state and segment preferences."""
+        from phone_pilot.core import runtime_config
+
         self.device_serial = device_serial
         self.out_dir = out_dir
         self.device_info_out_dir = device_info_out_dir
@@ -230,6 +244,12 @@ class WorkflowScreenRecorder:
         self.size = _safe_size(size)
         self.segment_time_limit_s = _clamp_time_limit_s(int(segment_time_limit_s))
         self.remote_dir = remote_dir
+        self.max_duration_s = runtime_config.get_max_record_duration_s(max_duration_s)
+        self.max_segments = runtime_config.get_android_max_segments(
+            max_segments,
+            segment_s=self.segment_time_limit_s,
+            max_duration_s=self.max_duration_s,
+        )
 
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -341,8 +361,20 @@ class WorkflowScreenRecorder:
         profiles = deduped
         prof_i = 0
         consecutive_fail = 0
+        run_t0 = time.monotonic()
 
         while not self._stop.is_set():
+            if self.max_segments > 0 and seg >= self.max_segments:
+                self._stop.set()
+                break
+            if self.max_duration_s > 0:
+                rem_s = self.max_duration_s - (time.monotonic() - run_t0)
+                if rem_s <= 0:
+                    self._stop.set()
+                    break
+                eff_seg_limit = min(self.segment_time_limit_s, max(1, int(round(rem_s))))
+            else:
+                eff_seg_limit = self.segment_time_limit_s
             bit_rate, size = profiles[min(prof_i, len(profiles) - 1)]
             seg_id = f"{seg:03d}"
             remote_path = (
@@ -357,7 +389,7 @@ class WorkflowScreenRecorder:
                 "--bit-rate",
                 str(int(bit_rate)),
                 "--time-limit",
-                str(self.segment_time_limit_s),
+                str(eff_seg_limit),
             ]
             if size:
                 cmd += ["--size", str(size)]
@@ -373,10 +405,23 @@ class WorkflowScreenRecorder:
             with self._lock:
                 self._cur_proc = proc
 
-            # Wait until segment ends or stop is requested.
+            # Wait until segment ends, stop is requested, or max_duration_s elapses.
             while proc.poll() is None and not self._stop.is_set():
+                if self.max_duration_s > 0 and (time.monotonic() - run_t0) >= self.max_duration_s:
+                    self._stop.set()
+                    break
                 time.sleep(0.2)
             if self._stop.is_set() and proc.poll() is None:
+                try:
+                    subprocess.run(
+                        adb_prefix(self.device_serial) + ["shell", "pkill", "-INT", "screenrecord"],
+                        capture_output=True,
+                        timeout=3.0,
+                        check=False,
+                        stdin=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    pass
                 try:
                     proc.send_signal(signal.SIGINT)
                 except Exception:

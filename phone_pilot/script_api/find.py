@@ -10,6 +10,7 @@ from __future__ import annotations
 import pathlib
 import re
 import time
+from collections.abc import Sequence
 from typing import Any, Optional
 
 from phone_pilot.core.ui import Box, UIElement, UIElementList

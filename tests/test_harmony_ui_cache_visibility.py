@@ -97,7 +97,7 @@ class TestHarmonyUICache(unittest.TestCase):
         mock_get_hm.return_value = mock_hm
 
         # Call with normal cache
-        res1 = self.driver.dump_ui_hierarchy()
+        self.driver.dump_ui_hierarchy()
         self.assertEqual(mock_hm.dump_hierarchy.call_count, 1)
 
         # Fast-forward / simulate time passing beyond TTL by manually updating entry created_at
@@ -106,7 +106,7 @@ class TestHarmonyUICache(unittest.TestCase):
             if key in ui_snapshot_cache._cache:
                 ui_snapshot_cache._cache[key].created_at -= 1.0  # 1s ago > 0.5s TTL
 
-        res2 = self.driver.dump_ui_hierarchy()
+        self.driver.dump_ui_hierarchy()
         self.assertEqual(mock_hm.dump_hierarchy.call_count, 2)
 
     @patch("phone_pilot.harmony.driver._get_hm")

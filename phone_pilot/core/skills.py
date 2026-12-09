@@ -14,9 +14,31 @@ from typing import Optional
 
 from phone_pilot.core.protocols import DeviceDriver
 from phone_pilot.core.resource import resolve_or_cache_path
-from phone_pilot.extensions.vision import template, features, annotate
-from phone_pilot.extensions.ocr import tesseract
-from phone_pilot.extensions.diff import screenshot as diff_module
+
+_LAZY_MODULES = {
+    "template": "phone_pilot.extensions.vision.template",
+    "features": "phone_pilot.extensions.vision.features",
+    "annotate": "phone_pilot.extensions.vision.annotate",
+    "tesseract": "phone_pilot.extensions.ocr.tesseract",
+    "diff_module": "phone_pilot.extensions.diff.screenshot",
+}
+
+
+def __getattr__(name: str):
+    mod_path = _LAZY_MODULES.get(name)
+    if mod_path is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod = importlib.import_module(mod_path)
+    globals()[name] = mod
+    return mod
+
+
+def _ext(name: str):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 
 class DeviceSkills:
@@ -131,7 +153,7 @@ class DeviceSkills:
         screen_bytes = self.driver.screen.screenshot()
         template_bytes = pathlib.Path(template_path).read_bytes()
 
-        return template.match_template(
+        return _ext("template").match_template(
             screen_bytes,
             template_bytes,
             threshold=threshold,
@@ -166,7 +188,7 @@ class DeviceSkills:
         screen_bytes = self.driver.screen.screenshot()
         template_bytes = pathlib.Path(template_path).read_bytes()
 
-        return features.match_features_sift(
+        return _ext("features").match_features_sift(
             screen_bytes,
             template_bytes,
             ratio_thresh=ratio_thresh,
@@ -206,7 +228,7 @@ class DeviceSkills:
         """
         screen_bytes = self.driver.screen.screenshot()
 
-        return tesseract.ocr_and_find(
+        return _ext("tesseract").ocr_and_find(
             screen_bytes,
             query,
             lang=lang,
@@ -236,7 +258,7 @@ class DeviceSkills:
         """
         current_bytes = self.driver.screen.screenshot()
 
-        return diff_module.compare_screenshots(
+        return _ext("diff_module").compare_screenshots(
             baseline_bytes,
             current_bytes,
             mask_regions=mask_regions,
@@ -251,4 +273,4 @@ class DeviceSkills:
             {"is_black": bool, "mean_gray": float, "dark_ratio": float}
         """
         screen_bytes = self.driver.screen.screenshot()
-        return annotate.is_mostly_black(screen_bytes)
+        return _ext("annotate").is_mostly_black(screen_bytes)

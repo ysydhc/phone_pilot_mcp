@@ -9,11 +9,9 @@ Persists package metadata and launch profiles into the device database.
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 from pathlib import Path
-import re
 from typing import BinaryIO, Optional, Union
 import zipfile
 

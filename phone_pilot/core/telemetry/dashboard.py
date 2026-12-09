@@ -163,7 +163,6 @@ class DashboardGenerator:
         detail_table_html = "\n".join(detail_rows_html) if detail_rows_html else "<tr><td colspan='9'>暂无明细记录</td></tr>"
 
         # 脑图与全量字典内嵌
-        mindmap_json_str = json.dumps(mindmap_data, ensure_ascii=False) if mindmap_data else "{}"
         records_json_str = json.dumps(detail_records_map, ensure_ascii=False)
 
         return f"""<!DOCTYPE html>

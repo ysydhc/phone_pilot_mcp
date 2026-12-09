@@ -5,7 +5,6 @@ from phone_pilot.core.ui.page import (
     PageNode,
     PageSignature,
     PageFlowAssembler,
-    PageTransition,
 )
 
 

@@ -30,27 +30,45 @@ Usage:
     # Start: phone-pilot-mcp
 """
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 
-# Convenience imports
-from phone_pilot.core import (
-    DeviceSkills,
-    DeviceDriver,
-    res_add,
-    res_update,
-    res_delete,
-    res_get,
-    res_list,
-    res_resolve,
-    resolve_res_ref,
-    resolve_or_cache_path,
-)
-from phone_pilot.android import AndroidDriver
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "DeviceSkills": ("phone_pilot.core.skills", "DeviceSkills"),
+    "DeviceDriver": ("phone_pilot.core.protocols", "DeviceDriver"),
+    "AndroidDriver": ("phone_pilot.android.driver", "AndroidDriver"),
+    "HarmonyDriver": ("phone_pilot.harmony", "HarmonyDriver"),
+    "res_add": ("phone_pilot.core.resource", "res_add"),
+    "res_update": ("phone_pilot.core.resource", "res_update"),
+    "res_delete": ("phone_pilot.core.resource", "res_delete"),
+    "res_get": ("phone_pilot.core.resource", "res_get"),
+    "res_list": ("phone_pilot.core.resource", "res_list"),
+    "res_resolve": ("phone_pilot.core.resource", "res_resolve"),
+    "resolve_res_ref": ("phone_pilot.core.resource", "resolve_res_ref"),
+    "resolve_or_cache_path": ("phone_pilot.core.resource", "resolve_or_cache_path"),
+}
 
-try:
-    from phone_pilot.harmony import HarmonyDriver
-except ImportError:
-    HarmonyDriver = None  # type: ignore[assignment,misc]
+
+def __getattr__(name: str):
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    try:
+        mod = importlib.import_module(target[0])
+        val = getattr(mod, target[1])
+    except ImportError:
+        if name == "HarmonyDriver":
+            val = None
+        else:
+            raise
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))
+
 
 __all__ = [
     "__version__",
@@ -67,3 +85,16 @@ __all__ = [
     "resolve_res_ref",
     "resolve_or_cache_path",
 ]
+
+# Emergency rollback switch: restore legacy eager imports when PHONE_PILOT_EAGER_IMPORTS=1
+from phone_pilot.core.runtime_config import is_eager_imports_enabled as _is_eager_imports_enabled  # noqa: E402
+
+if _is_eager_imports_enabled():
+    for _sym in __all__:
+        if _sym != "__version__":
+            __getattr__(_sym)
+    try:
+        import phone_pilot.extensions.diff.screenshot as _eager_diff  # noqa: F401
+        import phone_pilot.extensions.vision.template as _eager_tpl  # noqa: F401
+    except Exception:
+        pass

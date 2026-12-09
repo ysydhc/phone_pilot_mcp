@@ -100,6 +100,8 @@ class AndroidScreenDriver:
         self._device_serial = device_serial
         self._recording_process = None
         self._recording_path = None
+        self._record_guard = None
+        self._recording_truncated = False
 
     def screenshot(self) -> bytes:
         """Capture current screen as PNG bytes."""
@@ -113,7 +115,7 @@ class AndroidScreenDriver:
         return size
 
     def start_screenrecord(self, path: str, **kwargs) -> dict:
-        """Start screen recording with automatic 180s segment chaining for long runs (>3 min).
+        """Start screen recording with automatic 180s segment chaining bounded by max_duration_s / max_segments.
 
         Args:
             path: Filename (e.g. ``record_123456.mp4``).
@@ -122,11 +124,33 @@ class AndroidScreenDriver:
             dict with ``remote_path`` – the actual on-device path.
         """
         from phone_pilot.android.adb.utils import adb_prefix
+        from phone_pilot.core import runtime_config
+        from phone_pilot.core.process_guard import RecorderGuardHandle
+        import os
         import subprocess
         import threading
+        import time
 
-        time_limit = kwargs.get("time_limit_s", 180)
+        time_limit = max(1, min(int(kwargs.get("time_limit_s", 180)), 180))
         bitrate = kwargs.get("bitrate", "4M")
+        max_duration_s = runtime_config.get_max_record_duration_s(
+            kwargs.get("max_duration_s")
+        )
+        max_segments = runtime_config.get_android_max_segments(
+            kwargs.get("max_segments"),
+            segment_s=time_limit,
+            max_duration_s=max_duration_s,
+        )
+        orphan_guard = runtime_config.is_record_orphan_guard_enabled(
+            kwargs.get("orphan_guard")
+        )
+
+        if self._record_guard is not None:
+            try:
+                self._record_guard.close()
+            except Exception:
+                pass
+            self._record_guard = None
 
         remote_path = f"/sdcard/{path}"
         stem = path[:-4] if path.endswith(".mp4") else path
@@ -135,13 +159,17 @@ class AndroidScreenDriver:
         self._recording_remote = remote_path
         self._recording_segments = [remote_path]
         self._recording_stop_evt = threading.Event()
+        self._recording_truncated = False
+        started_mono = time.monotonic()
 
-        def _spawn_seg(r_path: str):
+        popen_grp: dict = {"process_group": 0} if os.name == "posix" else {}
+
+        def _spawn_seg(r_path: str, seg_limit: int):
             cmd = adb_prefix(self._device_serial) + [
                 "shell",
                 "screenrecord",
                 "--time-limit",
-                str(time_limit),
+                str(max(1, min(int(seg_limit), 180))),
                 "--bit-rate",
                 str(bitrate),
                 r_path,
@@ -151,27 +179,107 @@ class AndroidScreenDriver:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 stdin=subprocess.DEVNULL,
+                **popen_grp,
             )
 
-        self._recording_process = _spawn_seg(remote_path)
+        first_limit = (
+            min(time_limit, max(1, int(round(max_duration_s))))
+            if max_duration_s > 0
+            else time_limit
+        )
+        self._recording_process = _spawn_seg(remote_path, first_limit)
+
+        stop_cmd = adb_prefix(self._device_serial) + [
+            "shell",
+            "pkill",
+            "-INT",
+            "screenrecord",
+        ]
+        cleanup_cmd = adb_prefix(self._device_serial) + [
+            "shell",
+            "sh",
+            "-c",
+            f"rm -f '/sdcard/{stem}.mp4' '/sdcard/{stem}_seg'*.mp4",
+        ]
+
+        def _on_timeout() -> None:
+            self._recording_truncated = True
+            self._recording_stop_evt.set()
+
+        self._record_guard = RecorderGuardHandle(
+            self._recording_process,
+            expected_cmd="screenrecord",
+            max_duration_s=max_duration_s,
+            orphan_guard=orphan_guard,
+            stop_cmds=[stop_cmd],
+            cleanup_cmds=[cleanup_cmd],
+            on_timeout_cb=_on_timeout,
+        )
 
         def _chain_worker():
             seg_idx = 1
             while not self._recording_stop_evt.is_set():
+                if max_duration_s > 0 and (time.monotonic() - started_mono) >= max_duration_s:
+                    self._recording_truncated = True
+                    self._recording_stop_evt.set()
+                    try:
+                        subprocess.run(stop_cmd, capture_output=True, timeout=3, stdin=subprocess.DEVNULL)
+                    except Exception:
+                        pass
+                    break
                 proc = self._recording_process
                 if proc is None:
                     break
                 rc = proc.poll()
                 if rc is None:
-                    self._recording_stop_evt.wait(0.5)
+                    self._recording_stop_evt.wait(0.25)
                     continue
                 if self._recording_stop_evt.is_set():
                     break
-                # Previous 180s segment finished naturally while test is still running -> chain next segment
+                if max_segments > 0 and seg_idx >= max_segments:
+                    self._recording_truncated = True
+                    self._recording_stop_evt.set()
+                    break
+                next_limit = time_limit
+                if max_duration_s > 0:
+                    rem_s = max_duration_s - (time.monotonic() - started_mono)
+                    if rem_s < 1.0:
+                        self._recording_truncated = True
+                        self._recording_stop_evt.set()
+                        break
+                    next_limit = min(time_limit, max(1, int(round(rem_s))))
+                # Previous segment finished naturally while test is still running -> chain next segment
                 next_remote = f"/sdcard/{stem}_seg{seg_idx}.mp4"
                 seg_idx += 1
                 self._recording_segments.append(next_remote)
-                self._recording_process = _spawn_seg(next_remote)
+                next_proc = _spawn_seg(next_remote, next_limit)
+                self._recording_process = next_proc
+                prev_guard = self._record_guard
+                prev_paths = (
+                    list(getattr(prev_guard, "cleanup_paths", []) or [])
+                    if prev_guard is not None
+                    else []
+                )
+                if prev_guard is not None:
+                    try:
+                        prev_guard.close()
+                    except Exception:
+                        pass
+                rem_budget = (
+                    max(0.5, max_duration_s - (time.monotonic() - started_mono))
+                    if max_duration_s > 0
+                    else 0.0
+                )
+                self._record_guard = RecorderGuardHandle(
+                    next_proc,
+                    expected_cmd="screenrecord",
+                    max_duration_s=rem_budget,
+                    orphan_guard=orphan_guard,
+                    cleanup_paths=prev_paths,
+                    stop_cmds=[stop_cmd],
+                    cleanup_cmds=[cleanup_cmd],
+                    on_timeout_cb=_on_timeout,
+                )
 
         self._recording_thread = threading.Thread(
             target=_chain_worker, name="pp-screenrecord-chain", daemon=True
@@ -183,7 +291,9 @@ class AndroidScreenDriver:
             "path": path,
             "remote_path": remote_path,
             "device_serial": self._device_serial,
-            "time_limit_s": time_limit,
+            "time_limit_s": first_limit,
+            "max_duration_s": max_duration_s,
+            "max_segments": max_segments,
         }
 
     def stop_screenrecord(self) -> dict:
@@ -197,6 +307,14 @@ class AndroidScreenDriver:
         if stop_evt is not None:
             stop_evt.set()
 
+        guard = getattr(self, "_record_guard", None)
+        truncated = bool(getattr(self, "_recording_truncated", False))
+        if guard is not None:
+            try:
+                truncated = truncated or bool(guard.check_truncated())
+            except Exception:
+                pass
+
         proc = self._recording_process
         if proc is not None:
             try:
@@ -204,6 +322,7 @@ class AndroidScreenDriver:
                     adb_prefix(self._device_serial) + ["shell", "pkill", "-INT", "screenrecord"],
                     capture_output=True,
                     timeout=3,
+                    stdin=subprocess.DEVNULL,
                 )
                 proc.wait(timeout=3)
             except Exception:
@@ -217,6 +336,14 @@ class AndroidScreenDriver:
         if chain_thread is not None and chain_thread.is_alive():
             chain_thread.join(timeout=2.0)
 
+        if guard is not None:
+            try:
+                truncated = truncated or bool(guard.check_truncated())
+                guard.close()
+            except Exception:
+                pass
+        self._record_guard = None
+
         time.sleep(0.6)  # Let file finalize
 
         path = self._recording_path
@@ -224,13 +351,17 @@ class AndroidScreenDriver:
         self._recording_process = None
         self._recording_path = None
         self._recording_segments = []
+        self._recording_truncated = False
 
-        return {
+        res: dict = {
             "ok": True,
             "path": path,
             "remote_segments": segments,
             "device_serial": self._device_serial,
         }
+        if truncated:
+            res["truncated_by_max_duration"] = True
+        return res
 
 
 class AndroidUIDriver:

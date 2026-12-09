@@ -874,6 +874,31 @@ def run_script(fn: Callable[[], int], *, ctx: Optional[ScriptContext] = None) ->
         except Exception as exc:
             _runner_log(f"  [perfetto] 启动失败: {exc}")
 
+    import signal as _signal
+    import threading as _threading
+
+    class _TerminationSignal(BaseException):
+        def __init__(self, signum: int) -> None:
+            super().__init__(f"terminated by signal {signum}")
+            self.signum = signum
+
+    prev_handlers: dict[int, Any] = {}
+    if _threading.current_thread() is _threading.main_thread():
+        def _on_term_signal(signum: int, _frame: Any) -> None:
+            raise _TerminationSignal(signum)
+
+        for _sig in (
+            _signal.SIGTERM,
+            getattr(_signal, "SIGHUP", None),
+        ):
+            if _sig is None:
+                continue
+            try:
+                prev_handlers[_sig] = _signal.getsignal(_sig)
+                _signal.signal(_sig, _on_term_signal)
+            except Exception:
+                pass
+
     try:
         if ctx is None:
             ctx = ScriptContext()
@@ -892,6 +917,10 @@ def run_script(fn: Callable[[], int], *, ctx: Optional[ScriptContext] = None) ->
             code = res
         else:
             code = 0
+    except _TerminationSignal as exc:
+        code = 128 + int(exc.signum)
+        error_msg = f"terminated_by_signal_{exc.signum}"
+        _runner_log(f"[SIGNAL] 收到终止信号 {exc.signum}，执行安全收尾...")
     except RetryExhausted as exc:
         code = 1
         error_msg = str(exc)
@@ -907,6 +936,11 @@ def run_script(fn: Callable[[], int], *, ctx: Optional[ScriptContext] = None) ->
 
         _tb.print_exc()
     finally:
+        for _sig, _old_h in prev_handlers.items():
+            try:
+                _signal.signal(_sig, _old_h)
+            except Exception:
+                pass
         _finalize_run(
             ctx,
             code,

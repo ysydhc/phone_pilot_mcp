@@ -6,7 +6,6 @@ Tests for set_wifi_enabled, set_airplane_mode, get_notifications in utils, drive
 
 from __future__ import annotations
 
-import asyncio
 import subprocess
 import sys
 import unittest

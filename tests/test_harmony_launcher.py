@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 import unittest
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import patch
 
 from phone_pilot.harmony.device import utils as h_utils
 from phone_pilot.harmony.driver import HarmonyDriver

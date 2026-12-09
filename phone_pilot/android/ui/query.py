@@ -22,9 +22,39 @@ from phone_pilot.android.ui.automator import (
     parse_uiautomator_nodes,
     find_nodes,
 )
-from phone_pilot.extensions.vision.template import find_template_on_screen_with_fallback
-from phone_pilot.extensions.ocr.tesseract import ocr_screenshot_and_find
-from phone_pilot.extensions.lang.translate import translate_candidates
+
+_LAZY_ATTRS = {
+    "find_template_on_screen_with_fallback": (
+        "phone_pilot.extensions.vision.template",
+        "find_template_on_screen_with_fallback",
+    ),
+    "ocr_screenshot_and_find": (
+        "phone_pilot.extensions.ocr.tesseract",
+        "ocr_screenshot_and_find",
+    ),
+    "translate_candidates": (
+        "phone_pilot.extensions.lang.translate",
+        "translate_candidates",
+    ),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_ATTRS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod = importlib.import_module(target[0])
+    val = getattr(mod, target[1])
+    globals()[name] = val
+    return val
+
+
+def _lazy_dep(name: str):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 
 def collect_node_texts(nodes: list[UINode]) -> list[str]:
@@ -263,7 +293,7 @@ def element_query_impl(
             if key not in selector:
                 continue
             try:
-                candidates = translate_candidates(str(selector.get(key) or ""))
+                candidates = _lazy_dep("translate_candidates")(str(selector.get(key) or ""))
             except Exception:
                 candidates = [str(selector.get(key) or "")]
             for cand in candidates[1:]:
@@ -391,7 +421,7 @@ def element_exists_impl(
 
             # Translation fallback (UIAutomator)
             try:
-                candidates = translate_candidates(str(query))
+                candidates = _lazy_dep("translate_candidates")(str(query))
             except Exception:
                 candidates = [str(query)]
             for cand in candidates[1:]:
@@ -411,7 +441,7 @@ def element_exists_impl(
             try:
                 queries = candidates if "candidates" in locals() else [query]
                 for cand in queries:
-                    ocr_result = ocr_screenshot_and_find(
+                    ocr_result = _lazy_dep("ocr_screenshot_and_find")(
                         device_serial=device_serial,
                         query=cand,
                         exact=exact,
@@ -439,7 +469,7 @@ def element_exists_impl(
     # Method 4: Try image matching
     if template_path:
         try:
-            img_result = find_template_on_screen_with_fallback(
+            img_result = _lazy_dep("find_template_on_screen_with_fallback")(
                 device_serial=device_serial,
                 template_path=template_path,
                 threshold=threshold,

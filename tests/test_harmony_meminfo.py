@@ -6,7 +6,6 @@ Tests parse_harmony_meminfo, capture_meminfo, diff/compare_meminfo, HarmonyDrive
 
 from __future__ import annotations
 
-import asyncio
 import subprocess
 import sys
 import unittest

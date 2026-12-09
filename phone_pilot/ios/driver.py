@@ -227,6 +227,7 @@ class iOSScreenDriver:
         self._record_proc: Optional[subprocess.Popen] = None
         self._record_path: Optional[str] = None
         self._record_engine: Optional[str] = None
+        self._record_guard: Optional[object] = None
 
     def screenshot(self) -> bytes:
         """Capture current screen as PNG bytes via WDA."""
@@ -336,12 +337,32 @@ class iOSScreenDriver:
             return False
 
     def start_screenrecord(self, path: str, **kwargs) -> dict:
-        """Start screen recording.
+        """Start screen recording with configurable max-duration fuse & orphan guard.
 
         - Simulator: ``xcrun simctl io <udid> recordVideo --force <path>``
         - Real device: WDA MJPEG stream + ``ffmpeg -f mjpeg -use_wallclock_as_timestamps 1``
           to H.264 MP4 (supports ``mjpeg_url=...`` and ``skip_probe=True`` kwargs).
         """
+        import os
+        from phone_pilot.core import runtime_config
+        from phone_pilot.core.process_guard import RecorderGuardHandle
+
+        max_duration_s = runtime_config.get_max_record_duration_s(
+            kwargs.get("max_duration_s")
+        )
+        orphan_guard = runtime_config.is_record_orphan_guard_enabled(
+            kwargs.get("orphan_guard")
+        )
+        cleanup_paths = list(kwargs.get("cleanup_paths") or [])
+
+        if self._record_guard is not None:
+            try:
+                self._record_guard.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self._record_guard = None
+
+        popen_grp: dict = {"process_group": 0} if os.name == "posix" else {}
         form = pmd_utils.detect_form_factor(self._serial)
         if form != "simulator":
             import shutil
@@ -382,6 +403,10 @@ class iOSScreenDriver:
                     "1",
                     "-i",
                     mjpeg_url,
+                ]
+                if max_duration_s > 0:
+                    cmd += ["-t", str(round(max_duration_s, 2))]
+                cmd += [
                     "-c:v",
                     "libx264",
                     "-preset",
@@ -397,9 +422,18 @@ class iOSScreenDriver:
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    **popen_grp,
                 )
                 self._record_path = path
                 self._record_engine = "wda_mjpeg_ffmpeg"
+                self._record_guard = RecorderGuardHandle(
+                    self._record_proc,
+                    expected_cmd="ffmpeg",
+                    max_duration_s=max_duration_s,
+                    orphan_guard=orphan_guard,
+                    cleanup_paths=cleanup_paths,
+                    stdin_quit_bytes=b"q\n",
+                )
             except Exception as exc:  # noqa: BLE001
                 return _err("screenrecord_start_failed", detail=str(exc))
             return {
@@ -407,6 +441,7 @@ class iOSScreenDriver:
                 "path": path,
                 "engine": "wda_mjpeg_ffmpeg",
                 "mjpeg_url": mjpeg_url,
+                "max_duration_s": max_duration_s,
             }
 
         try:
@@ -419,13 +454,29 @@ class iOSScreenDriver:
                 path,
             ]
             self._record_proc = subprocess.Popen(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **popen_grp,
             )
             self._record_path = path
             self._record_engine = "simctl"
+            self._record_guard = RecorderGuardHandle(
+                self._record_proc,
+                expected_cmd="recordVideo",
+                max_duration_s=max_duration_s,
+                orphan_guard=orphan_guard,
+                cleanup_paths=cleanup_paths,
+            )
         except Exception as exc:  # noqa: BLE001
             return _err("screenrecord_start_failed", detail=str(exc))
-        return {"ok": True, "path": path, "engine": "simctl"}
+        return {
+            "ok": True,
+            "path": path,
+            "engine": "simctl",
+            "max_duration_s": max_duration_s,
+        }
 
     def stop_screenrecord(self) -> dict:
         """Stop screen recording; tolerate an already-exited process.
@@ -440,6 +491,13 @@ class iOSScreenDriver:
         path = self._record_path
         proc = self._record_proc
         engine = self._record_engine or "simctl"
+        guard = self._record_guard
+        truncated = False
+        if guard is not None:
+            try:
+                truncated = bool(guard.check_truncated())  # type: ignore[attr-defined]
+            except Exception:
+                truncated = False
         try:
             if engine == "wda_mjpeg_ffmpeg" and getattr(proc, "stdin", None) is not None:
                 try:
@@ -460,10 +518,20 @@ class iOSScreenDriver:
         except (ProcessLookupError, OSError) as exc:
             logger.debug("recording process already exited: %s", exc)
         finally:
+            if guard is not None:
+                try:
+                    truncated = truncated or bool(guard.check_truncated())  # type: ignore[attr-defined]
+                    guard.close()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            self._record_guard = None
             self._record_proc = None
             self._record_path = None
             self._record_engine = None
-        return {"ok": True, "path": path, "engine": engine}
+        res: dict = {"ok": True, "path": path, "engine": engine}
+        if truncated:
+            res["truncated_by_max_duration"] = True
+        return res
 
 
 # ---------------------------------------------------------------------------

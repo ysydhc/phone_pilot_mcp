@@ -19,16 +19,23 @@ Error codes (FROZEN, Plan §1.2):
 
 from __future__ import annotations
 
+import atexit
+import glob
 import hashlib
 import json
 import logging
 import os
+import pathlib
+import plistlib
 import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
-from typing import Optional
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 from phone_pilot.ios.pmd import runner as pmd_runner
@@ -85,6 +92,8 @@ _failed_serials: _CooldownSet = _CooldownSet()
 _serial_urls: dict[str, str] = {}
 _serial_mjpeg_urls: dict[str, str] = {}
 _forward_procs: dict[str, list[subprocess.Popen]] = {}
+_last_heartbeat_touch: dict[str, float] = {}
+_HEARTBEAT_THROTTLE_S: float = 5.0
 
 # Negative cache for simulator WDA runner installation check (30s TTL)
 _WDA_RUNNER_ABSENT_TTL_S: float = 30.0
@@ -339,6 +348,7 @@ def ensure_real_device_wda_forward(
             procs.append(
                 subprocess.Popen(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -483,13 +493,448 @@ def _verify_client_serial(
             )
 
 
+def _safe_wda_tag(serial: str, port: int) -> str:
+    clean = re.sub(r"[^\w\-\.]", "_", (serial or "default").strip())
+    return f"wda_{clean}_{int(port)}"
+
+
+def touch_wda_heartbeat(serial: str, *, port: Optional[int] = None) -> None:
+    """Throttled update of the WDA supervisor heartbeat file so active sessions aren't reaped."""
+    if not serial:
+        return
+    now = time.monotonic()
+    last = _last_heartbeat_touch.get(serial, 0.0)
+    if (now - last) < _HEARTBEAT_THROTTLE_S:
+        return
+    _last_heartbeat_touch[serial] = now
+    try:
+        from phone_pilot.core import runtime_config
+
+        if port is None:
+            parsed = urlparse(wda_base_url(serial))
+            port = parsed.port or 8100
+        rt_dir = runtime_config.get_wda_runtime_dir()
+        hb_path = rt_dir / f"{_safe_wda_tag(serial, port)}.heartbeat"
+        if hb_path.exists():
+            os.utime(hb_path, None)
+    except Exception:
+        pass
+
+
+def is_wda_xctest_healthy(base_url: str, *, timeout_s: float = 2.5) -> tuple[bool, str]:
+    """Probe both `/status` and `/source?format=json` to reject unattached Xcode 26 zombie WDA."""
+    base = base_url.rstrip("/")
+    try:
+        req_st = urllib.request.Request(f"{base}/status", method="GET")
+        with urllib.request.urlopen(req_st, timeout=timeout_s) as resp:
+            if resp.status != 200:
+                return False, f"status_http_{resp.status}"
+    except Exception as exc:
+        return False, f"unreachable:{exc}"
+
+    try:
+        req_src = urllib.request.Request(f"{base}/source?format=json", method="GET")
+        with urllib.request.urlopen(req_src, timeout=timeout_s) as resp_src:
+            if resp_src.status != 200:
+                return False, f"orphan_unattached_source_http_{resp_src.status}"
+            body = resp_src.read(4096)
+            if not body:
+                return False, "orphan_unattached_empty_source"
+            return True, "healthy"
+    except urllib.error.HTTPError as hexc:
+        return False, f"orphan_unattached_source_http_{hexc.code}"
+    except Exception as exc:
+        return False, f"orphan_unattached_source_err:{exc}"
+
+
+def locate_simulator_wda_runner_app(
+    serial: str = "",
+    *,
+    strict_udid: bool = False,
+) -> Optional[str]:
+    """Locate prebuilt `WebDriverAgentRunner-Runner.app` in CoreSimulator or DerivedData."""
+    env_override = (os.environ.get("PHONE_PILOT_WDA_RUNNER_APP") or "").strip()
+    if env_override:
+        cand_env = pathlib.Path(env_override).expanduser()
+        if (cand_env / "PlugIns" / "WebDriverAgentRunner.xctest").is_dir():
+            return str(cand_env.resolve())
+
+    patterns: list[str] = []
+    if serial:
+        patterns.append(
+            f"~/Library/Developer/CoreSimulator/Devices/{serial}/data/Containers/Bundle/Application/*/WebDriverAgentRunner-Runner.app"
+        )
+    if not strict_udid:
+        patterns.extend(
+            [
+                "~/Library/Developer/CoreSimulator/Devices/*/data/Containers/Bundle/Application/*/WebDriverAgentRunner-Runner.app",
+                "~/Library/Developer/Xcode/DerivedData/*/Build/Products/*-iphonesimulator/WebDriverAgentRunner-Runner.app",
+            ]
+        )
+    for pat in patterns:
+        matches = glob.glob(os.path.expanduser(pat))
+        matches.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0.0, reverse=True)
+        for cand in matches:
+            if os.path.isdir(os.path.join(cand, "PlugIns", "WebDriverAgentRunner.xctest")):
+                return str(pathlib.Path(cand).resolve())
+    return None
+
+
+def build_wda_xctestrun(
+    runner_app: str | pathlib.Path,
+    *,
+    port: int = 8100,
+    target_app_path: str = "",
+    out_path: Optional[pathlib.Path] = None,
+) -> pathlib.Path:
+    """Generate an Xcode 26+ compatible `.xctestrun` plist with quiet IPC logging defaults."""
+    from phone_pilot.core import runtime_config
+
+    runner_p = pathlib.Path(runner_app).expanduser().resolve()
+    xctest_bundle = runner_p / "PlugIns" / "WebDriverAgentRunner.xctest"
+    ui_target_p = runner_p
+    if target_app_path and str(target_app_path).strip():
+        cand = pathlib.Path(str(target_app_path).strip()).expanduser()
+        if cand.is_dir():
+            ui_target_p = cand.resolve()
+
+    dep_paths = [str(runner_p), str(xctest_bundle)]
+    if str(ui_target_p) not in dep_paths:
+        dep_paths.append(str(ui_target_p))
+
+    dt_mode = "YES" if (os.environ.get("PHONE_PILOT_WDA_DEBUG_LOG") or "").strip() in ("1", "true", "yes") else "NO"
+    dest = (
+        pathlib.Path(out_path)
+        if out_path is not None
+        else (runtime_config.get_wda_runtime_dir() / f"wda_port_{int(port)}.xctestrun")
+    )
+    payload = {
+        "WebDriverAgentRunner": {
+            "BlueprintName": "WebDriverAgentRunner",
+            "BundleIdentifiersForCrashReportEmphasis": [
+                "com.facebook.WebDriverAgentLib",
+                "com.facebook.WebDriverAgentRunner",
+            ],
+            "DependentProductPaths": dep_paths,
+            "EnvironmentVariables": {
+                "OS_ACTIVITY_DT_MODE": dt_mode,
+                "SQLITE_ENABLE_THREAD_ASSERTIONS": "1",
+                "USE_PORT": str(int(port)),
+            },
+            "IsUITestBundle": True,
+            "IsXCTRunnerHostedTestBundle": True,
+            "ProductModuleName": "WebDriverAgentRunner",
+            "SystemAttachmentLifetime": "deleteAlways",
+            "UserAttachmentLifetime": "deleteAlways",
+            "TestBundlePath": "__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest",
+            "TestHostBundleIdentifier": "com.facebook.WebDriverAgentRunner.xctrunner",
+            "TestHostPath": str(runner_p),
+            "UITargetAppPath": str(ui_target_p),
+            "TestingEnvironmentVariables": {
+                "DYLD_FRAMEWORK_PATH": (
+                    "__TESTHOST__/Frameworks:"
+                    "__PLATFORMS__/iPhoneSimulator.platform/Developer/Library/Frameworks"
+                ),
+                "DYLD_LIBRARY_PATH": (
+                    "__TESTHOST__/Frameworks:"
+                    "__PLATFORMS__/iPhoneSimulator.platform/Developer/usr/lib"
+                ),
+                "USE_PORT": str(int(port)),
+            },
+        }
+    }
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("wb") as fh:
+        plistlib.dump(payload, fh)
+    return dest
+
+
+def reap_orphan_simulator_wda(
+    serial: str = "",
+    *,
+    port: int = 8100,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Terminate unattached or orphaned simulator WDA processes scoped to `serial` / `port`."""
+    from phone_pilot.core import runtime_config
+    from phone_pilot.core.process_guard import terminate_gracefully
+
+    reaped_pids: list[int] = []
+    try:
+        rt_dir = runtime_config.get_wda_runtime_dir()
+        if rt_dir.is_dir():
+            tag_prefix = _safe_wda_tag(serial, port) if serial else ""
+            for meta_file in rt_dir.glob("wda_*.meta.json"):
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                m_port = int(meta.get("port") or 0)
+                m_ser = str(meta.get("serial") or "")
+                m_state = str(meta.get("state") or "")
+                if m_state == "running" and (
+                    (port > 0 and m_port == port)
+                    or (tag_prefix and meta_file.name.startswith(tag_prefix))
+                    or (serial and m_ser == serial)
+                ):
+                    for key, exp_cmd in (
+                        ("supervisor_pid", "process_guard"),
+                        ("xcodebuild_pid", "xcodebuild"),
+                    ):
+                        pid = int(meta.get(key) or 0)
+                        if pid > 1:
+                            if terminate_gracefully(
+                                pid,
+                                pgid=0,
+                                expected_cmd=exp_cmd,
+                                first_sig=15,
+                                grace_s=2.0,
+                                term_grace_s=1.0,
+                            ):
+                                reaped_pids.append(pid)
+    except Exception:
+        pass
+
+    if port > 0:
+        for pat in (f"wda_sim_{port}", f"_{port}.xctestrun"):
+            try:
+                run_cmd(
+                    ["pkill", "-f", pat],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+
+    if serial:
+        try:
+            run_cmd(
+                [*pmd_utils.simctl_prefix(), "terminate", serial, "com.facebook.WebDriverAgentRunner.xctrunner"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    return {"ok": True, "serial": serial, "port": port, "reaped_pids": reaped_pids}
+
+
+def _resolve_xcodebuild_toolchain() -> tuple[str, dict[str, str]]:
+    env: dict[str, str] = {}
+    dev_dir = (os.environ.get("DEVELOPER_DIR") or "").strip()
+    if not dev_dir:
+        try:
+            xs = subprocess.run(
+                ["xcode-select", "-p"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            cand = (xs.stdout or "").strip()
+            if xs.returncode == 0 and cand and "CommandLineTools" not in cand and os.path.isdir(cand):
+                dev_dir = cand
+        except Exception:
+            pass
+    if not dev_dir and os.path.isdir("/Applications/Xcode.app/Contents/Developer"):
+        dev_dir = "/Applications/Xcode.app/Contents/Developer"
+    if dev_dir:
+        env["DEVELOPER_DIR"] = dev_dir
+        cand_xb = os.path.join(dev_dir, "usr", "bin", "xcodebuild")
+        if os.path.isfile(cand_xb):
+            return cand_xb, env
+    return shutil.which("xcodebuild") or "xcodebuild", env
+
+
+def ensure_simulator_wda_running(
+    serial: str,
+    *,
+    port: Optional[int] = None,
+    timeout_s: float = 25.0,
+    runner_app_override: str = "",
+    target_app_path: str = "",
+    idle_ttl_s: Optional[float] = None,
+    max_age_s: Optional[float] = None,
+    log_max_mb: Optional[float] = None,
+    xcodebuild_cmd_override: Optional[list[str]] = None,
+    health_fn: Optional[Callable[[], tuple[bool, str]]] = None,
+    exec_fn: Optional[Callable[..., Any]] = None,
+) -> dict[str, Any]:
+    """Ensure simulator WDA is running under `wda-supervisor` with fixed `-derivedDataPath`, log cap & Idle TTL."""
+    from phone_pilot.core import runtime_config
+    from phone_pilot.core import process_guard
+    from phone_pilot.core.device_lease import _DEFAULT_LOCK_DIR, _sanitize_serial
+
+    if not serial:
+        return {"ok": False, "error": "serial_required"}
+
+    if port is None:
+        parsed = urlparse(wda_base_url(serial))
+        port = parsed.port or 8100
+
+    base_url = f"http://127.0.0.1:{port}"
+    check_health = health_fn or (lambda: is_wda_xctest_healthy(base_url, timeout_s=2.5))
+    ok_init, det_init = check_health()
+    if ok_init:
+        set_wda_url(serial, base_url)
+        touch_wda_heartbeat(serial, port=port)
+        clear_wda_runner_cache(serial)
+        reset_wda(serial)
+        return {
+            "ok": True,
+            "already_running": True,
+            "port": port,
+            "serial": serial,
+            "detail": det_init,
+        }
+
+    reaped_orphan = False
+    port_busy = not _is_loopback_port_free(port)
+    if "orphan" in det_init.lower() or (health_fn is None and port_busy):
+        reap_orphan_simulator_wda(serial, port=port, run_cmd=exec_fn or subprocess.run)
+        reaped_orphan = True
+        if exec_fn is None:
+            time.sleep(0.5)
+
+    derived_data_dir = runtime_config.get_wda_derived_data_dir() / f"port_{port}"
+    runtime_dir = runtime_config.get_wda_runtime_dir()
+    derived_data_dir.mkdir(parents=True, exist_ok=True)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+
+    tag = _safe_wda_tag(serial, port)
+    xctestrun_path = runtime_dir / f"{tag}.xctestrun"
+    log_path = runtime_dir / f"{tag}.log"
+    meta_path = runtime_dir / f"{tag}.meta.json"
+    heartbeat_path = runtime_dir / f"{tag}.heartbeat"
+    sup_cfg_path = runtime_dir / f"{tag}.supervisor.json"
+
+    if xcodebuild_cmd_override is not None:
+        cmd = list(xcodebuild_cmd_override)
+        xb_env: dict[str, str] = {}
+    else:
+        runner_app = runner_app_override or locate_simulator_wda_runner_app(serial)
+        if not runner_app:
+            return {
+                "ok": False,
+                "error": "wda_runner_app_not_found",
+                "serial": serial,
+                "port": port,
+                "reaped_orphan": reaped_orphan,
+            }
+        build_wda_xctestrun(
+            runner_app,
+            port=port,
+            target_app_path=target_app_path,
+            out_path=xctestrun_path,
+        )
+        xcodebuild_bin, xb_env = _resolve_xcodebuild_toolchain()
+        cmd = [
+            xcodebuild_bin,
+            "test-without-building",
+            "-xctestrun",
+            str(xctestrun_path),
+            "-destination",
+            f"id={serial}",
+            "-derivedDataPath",
+            str(derived_data_dir),
+            "-quiet",
+        ]
+
+    eff_idle_s = runtime_config.get_wda_idle_ttl_s(idle_ttl_s)
+    eff_max_age_s = runtime_config.get_wda_max_age_s(max_age_s)
+    eff_log_max_b = runtime_config.get_wda_log_max_bytes(log_max_mb)
+    lease_meta_file = pathlib.Path(_DEFAULT_LOCK_DIR) / f"{_sanitize_serial(serial)}.json"
+
+    sup_payload = {
+        "mode": "wda-supervisor",
+        "serial": serial,
+        "port": port,
+        "cmd": cmd,
+        "env": xb_env,
+        "derived_data_dir": str(derived_data_dir),
+        "log_path": str(log_path),
+        "meta_path": str(meta_path),
+        "heartbeat_path": str(heartbeat_path),
+        "lease_meta_path": str(lease_meta_file),
+        "simctl_prefix": pmd_utils.simctl_prefix(),
+        "idle_ttl_s": eff_idle_s,
+        "max_age_s": eff_max_age_s,
+        "log_max_bytes": eff_log_max_b,
+    }
+    sup_cfg_path.write_text(json.dumps(sup_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    popen_kw: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "posix":
+        popen_kw["start_new_session"] = True
+
+    sup_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-S",
+            str(pathlib.Path(process_guard.__file__).resolve()),
+            "--config-file",
+            str(sup_cfg_path),
+        ],
+        **popen_kw,
+    )
+
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    while time.monotonic() < deadline:
+        if sup_proc.poll() is not None:
+            break
+        ok_now, det_now = check_health()
+        if ok_now:
+            set_wda_url(serial, base_url)
+            touch_wda_heartbeat(serial, port=port)
+            clear_wda_runner_cache(serial)
+            reset_wda(serial)
+            return {
+                "ok": True,
+                "bootstrapped": True,
+                "reaped_orphan": reaped_orphan,
+                "serial": serial,
+                "port": port,
+                "supervisor_pid": sup_proc.pid,
+                "derived_data_dir": str(derived_data_dir),
+                "log_path": str(log_path),
+                "meta_path": str(meta_path),
+                "heartbeat_path": str(heartbeat_path),
+                "cmd": cmd,
+                "detail": det_now,
+            }
+        time.sleep(0.25 if xcodebuild_cmd_override is not None else 0.5)
+
+    return {
+        "ok": False,
+        "error": "wda_start_timeout",
+        "serial": serial,
+        "port": port,
+        "reaped_orphan": reaped_orphan,
+        "derived_data_dir": str(derived_data_dir),
+        "log_path": str(log_path),
+        "meta_path": str(meta_path),
+        "cmd": cmd,
+    }
+
+
 def _try_launch_simulator_wda(serial: str) -> bool:
     """
     Best-effort auto-launch of an installed WebDriverAgentRunner on a booted simulator.
 
-    Uses a 30s negative cache when ``WebDriverAgentRunner`` is not installed on the
-    simulator to avoid redundant ``simctl listapps`` calls; cleared by ``install_app``.
-    Returns True if a launch command succeeded, False otherwise.
+    Prefers controlled `ensure_simulator_wda_running` (with XCTest attachment, fixed
+    `-derivedDataPath`, capped logs, and Idle TTL) when a prebuilt Runner `.app` exists
+    inside `<serial>`'s simulator container; falls back to `simctl launch` otherwise.
     """
     if not serial:
         return False
@@ -500,6 +945,15 @@ def _try_launch_simulator_wda(serial: str) -> bool:
     try:
         if pmd_utils.detect_form_factor(serial) != "simulator":
             return False
+        strict_runner = locate_simulator_wda_runner_app(serial, strict_udid=True)
+        if strict_runner:
+            boot = ensure_simulator_wda_running(
+                serial,
+                runner_app_override=strict_runner,
+                timeout_s=20.0,
+            )
+            if boot.get("ok"):
+                return True
         prefix = pmd_utils.simctl_prefix()
         proc = pmd_runner.run(prefix + ["listapps", serial], timeout_s=10.0)
         out = proc.stdout or ""
@@ -564,6 +1018,7 @@ def get_wda(serial: str):
             retry immediately), or connection attempt failed.
     """
     if serial in _cache:
+        touch_wda_heartbeat(serial)
         return _cache[serial]
 
     if serial in _failed_serials:
@@ -581,6 +1036,7 @@ def get_wda(serial: str):
         client = _connect_client(serial)
         _cache[serial] = client
         _failed_serials.discard(serial)
+        touch_wda_heartbeat(serial)
         logger.info("WDA connected to device [%s]", serial)
         return client
     except ImportError:
@@ -729,6 +1185,9 @@ def with_reconnect(serial: str, fn):
         return res
 
 
+atexit.register(release_all)
+
+
 __all__ = [
     "get_wda",
     "reset_wda",
@@ -744,6 +1203,12 @@ __all__ = [
     "ensure_real_device_wda_forward",
     "stop_wda_forward",
     "clear_wda_runner_cache",
+    "touch_wda_heartbeat",
+    "is_wda_xctest_healthy",
+    "locate_simulator_wda_runner_app",
+    "build_wda_xctestrun",
+    "reap_orphan_simulator_wda",
+    "ensure_simulator_wda_running",
     "_ensure_wda_class",
     "_connect_client",
     "_classify_error",

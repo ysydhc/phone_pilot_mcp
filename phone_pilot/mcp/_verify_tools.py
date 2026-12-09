@@ -13,18 +13,105 @@ Tools:
 from __future__ import annotations
 
 import asyncio  # noqa: F401 – available for downstream use
+import contextlib
+import ctypes
+import io
 import json
+import pathlib
 import re  # noqa: F401 – available for downstream use
+import sys
+import threading
+import weakref
 from pathlib import Path  # noqa: F401 – available for downstream use
 from typing import Any, Optional  # noqa: F401 – available for downstream use
-
-import pathlib
 
 from phone_pilot.mcp.server import mcp
 from phone_pilot.mcp._helpers import (
     get_driver,
     _resolve_device_serial,
 )
+
+
+class _ThreadLocalStdoutProxy:
+    """Thread-safe stdout proxy routing only the active worker thread's writes to its StringIO."""
+
+    def __init__(self, fallback: Any) -> None:
+        self._fallback = fallback
+        self._local = threading.local()
+
+    def _target(self) -> Any:
+        buf = getattr(self._local, "buf", None)
+        return buf if buf is not None else self._fallback
+
+    def write(self, s: str) -> int:
+        return self._target().write(s)
+
+    def flush(self) -> None:
+        self._target().flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target(), name)
+
+
+class _ScriptTerminated(BaseException):
+    """Uncatchable-by-Exception signal injected into timed-out/cancelled script threads."""
+
+
+_stdout_proxy_lock = threading.Lock()
+_stdout_proxy: Optional[_ThreadLocalStdoutProxy] = None
+_script_locks_guard = threading.Lock()
+_script_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+_lingering_worker: Optional[threading.Thread] = None
+
+
+def _get_script_exec_lock() -> asyncio.Lock:
+    """Return per-event-loop asyncio.Lock serializing sys.path/sys.modules script execution."""
+    loop = asyncio.get_running_loop()
+    with _script_locks_guard:
+        lock = _script_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _script_locks[loop] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _capture_thread_stdout(buf: io.StringIO):
+    """Capture `print()` output on the current thread without mutating global stdout for other threads."""
+    global _stdout_proxy
+    with _stdout_proxy_lock:
+        if not isinstance(sys.stdout, _ThreadLocalStdoutProxy):
+            _stdout_proxy = _ThreadLocalStdoutProxy(sys.stdout)
+            sys.stdout = _stdout_proxy  # type: ignore[assignment]
+        proxy = sys.stdout
+    prev = getattr(proxy._local, "buf", None)
+    proxy._local.buf = buf
+    try:
+        yield buf
+    finally:
+        proxy._local.buf = prev
+
+
+def _interrupt_worker_thread(
+    thread: threading.Thread, exc_type: type[BaseException] = _ScriptTerminated
+) -> bool:
+    """Best-effort async exception injection into a running CPython worker thread."""
+    ident = thread.ident
+    if ident is None or not thread.is_alive():
+        return False
+    try:
+        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(ident),
+            ctypes.py_object(exc_type),
+        )
+        if res > 1:
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), None)
+            return False
+        return res == 1
+    except Exception:
+        return False
 
 
 # =============================================================================
@@ -120,6 +207,64 @@ def _isolate_script_modules(script_path: pathlib.Path, repo_path: str = "") -> N
     importlib.invalidate_caches()
 
 
+def _cleanup_script_context(ctx: Any, error_msg: str | None = None) -> None:
+    """Best-effort teardown of any resources started on ``ctx`` during ``phone_run_script``."""
+    if ctx is None:
+        return
+    if hasattr(ctx, "_teardown_depth"):
+        ctx._teardown_depth += 1
+    try:
+        if getattr(ctx, "_mock_server", None) is not None:
+            try:
+                from phone_pilot.script_api.mock import mock_server_stop
+
+                mock_server_stop(ctx)
+            except Exception:
+                pass
+        if getattr(ctx, "_recording", False):
+            try:
+                ctx.stop_record()
+            except Exception:
+                drv = getattr(ctx, "_driver", None)
+                scr = getattr(drv, "screen", None) if drv is not None else None
+                guard = getattr(scr, "_record_guard", None) if scr is not None else None
+                if guard is not None:
+                    try:
+                        guard.close()
+                    except Exception:
+                        pass
+                ctx._recording = False
+        logcat_procs = getattr(ctx, "_logcat_processes", None)
+        if isinstance(logcat_procs, dict):
+            for name in list(logcat_procs.keys()):
+                try:
+                    ctx.stop_logcat(name)
+                except Exception:
+                    pass
+        session = getattr(ctx, "_session", None)
+        if session is not None:
+            try:
+                if not (session.run_dir / "run_meta.json").exists():
+                    steps_total = int(getattr(ctx, "_step_counter", 0) or 0)
+                    session.finalize(
+                        exit_code=0 if error_msg is None else 1,
+                        steps_total=steps_total,
+                        steps_passed=steps_total if error_msg is None else max(0, steps_total - 1),
+                        steps_failed=0 if error_msg is None else 1,
+                        error_message=error_msg or "",
+                    )
+                else:
+                    session.close()
+            except Exception:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+    finally:
+        if hasattr(ctx, "_teardown_depth"):
+            ctx._teardown_depth = max(0, ctx._teardown_depth - 1)
+
+
 @mcp.tool()
 async def phone_run_script(
     path: str,
@@ -161,11 +306,8 @@ async def phone_run_script(
         {ok, result, stdout, elapsed_ms, git_diff?, apk_installed?, error?}
     """
     import importlib.util
-    import io
-    import time as _time
-    import contextlib
-
     import os
+    import time as _time
     from phone_pilot.script_api import ScriptContext
 
     raw_p = pathlib.Path(path).expanduser()
@@ -177,8 +319,10 @@ async def phone_run_script(
     if not script_path.exists():
         return {"ok": False, "error": f"script not found: {path}"}
 
-    # Resolve device
-    resolved = _resolve_device_serial(device_serial or None, platform)
+    # Resolve device (offload to thread so adb/simctl never blocks event loop)
+    resolved = await asyncio.to_thread(
+        _resolve_device_serial, device_serial or None, platform
+    )
     serial, plat, err = resolved
     if err:
         return {"ok": False, "error": err}
@@ -188,7 +332,9 @@ async def phone_run_script(
     if install_apk:
         from phone_pilot.mcp._script_tools import _phone_install_app_sync
 
-        install_result = _phone_install_app_sync(serial, plat, install_apk)
+        install_result = await asyncio.to_thread(
+            _phone_install_app_sync, serial, plat, install_apk
+        )
         if not install_result.get("ok"):
             return {
                 "ok": False,
@@ -213,43 +359,136 @@ async def phone_run_script(
         script_path=str(script_path),
     )
 
-    # Isolate local sibling helper modules (e.g. atomic_ops.py) across workspaces
-    _isolate_script_modules(script_path, repo_path=repo_path)
-
-    # Dynamic import
-    spec = importlib.util.spec_from_file_location("_workflow_script", str(script_path))
-    if spec is None or spec.loader is None:
-        return {"ok": False, "error": f"cannot load script: {path}"}
-
-    module = importlib.util.module_from_spec(spec)
-
-    # Capture stdout
+    # Serialize script module isolation + execution so concurrent phone_run_script calls
+    # never clobber process-wide sys.path[0] / sibling helper modules in sys.modules.
     stdout_buf = io.StringIO()
     result = None
-    error_msg = None
+    error_msg: str | None = None
+    timed_out = False
+    missing_main = False
 
-    t0 = _time.monotonic()
-    try:
-        with contextlib.redirect_stdout(stdout_buf):
-            spec.loader.exec_module(module)
+    async with _get_script_exec_lock():
+        global _lingering_worker
+        if _lingering_worker is not None and _lingering_worker.is_alive():
+            _interrupt_worker_thread(_lingering_worker, _ScriptTerminated)
+            wait_cap = max(0.5, min(float(timeout_s or 5.0), 5.0))
+            await asyncio.to_thread(_lingering_worker.join, wait_cap)
+            if _lingering_worker.is_alive():
+                return {
+                    "ok": False,
+                    "error": "previous_script_still_terminating: previous timed-out script is still blocked in an uninterruptible call",
+                }
+        _lingering_worker = None
 
-            main_fn = getattr(module, "main", None)
-            if main_fn is None:
-                return {"ok": False, "error": "script has no main(ctx) function"}
+        _isolate_script_modules(script_path, repo_path=repo_path)
 
-            result = main_fn(ctx)
+        spec = importlib.util.spec_from_file_location("_workflow_script", str(script_path))
+        if spec is None or spec.loader is None:
+            return {"ok": False, "error": f"cannot load script: {path}"}
 
-    except Exception as exc:
-        error_msg = f"{type(exc).__name__}: {exc}"
-    finally:
+        module = importlib.util.module_from_spec(spec)
+
+        def _exec_sync():
+            nonlocal result, error_msg, missing_main
+            try:
+                with _capture_thread_stdout(stdout_buf):
+                    assert spec is not None and spec.loader is not None
+                    spec.loader.exec_module(module)
+
+                    main_fn = getattr(module, "main", None)
+                    if main_fn is None:
+                        missing_main = True
+                        return
+
+                    result = main_fn(ctx)
+            except BaseException as exc:
+                if not timed_out:
+                    error_msg = f"{type(exc).__name__}: {exc}"
+            finally:
+                _cleanup_script_context(ctx, error_msg=error_msg)
+
+        loop = asyncio.get_running_loop()
+        done_fut: asyncio.Future[None] = loop.create_future()
+
+        def _daemon_runner() -> None:
+            try:
+                _exec_sync()
+            finally:
+                try:
+                    loop.call_soon_threadsafe(
+                        lambda: None if done_fut.done() else done_fut.set_result(None)
+                    )
+                except RuntimeError:
+                    pass
+
+        worker_thread = threading.Thread(
+            target=_daemon_runner,
+            name=f"pp-run-script-{script_path.stem}",
+            daemon=True,
+        )
+        t0 = _time.monotonic()
+        worker_thread.start()
+        try:
+            if timeout_s is not None and float(timeout_s) > 0:
+                await asyncio.wait_for(done_fut, timeout=float(timeout_s))
+            else:
+                await done_fut
+        except asyncio.TimeoutError:
+            timed_out = True
+            error_msg = f"script_timeout: exceeded {timeout_s}s"
+            ctx.cancel(error_msg)
+            _interrupt_worker_thread(worker_thread, _ScriptTerminated)
+            try:
+                await asyncio.to_thread(worker_thread.join, 0.5)
+            except Exception:
+                pass
+            if worker_thread.is_alive():
+                _lingering_worker = worker_thread
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(_cleanup_script_context, ctx, error_msg),
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+        except asyncio.CancelledError:
+            timed_out = True
+            ctx.cancel("script_cancelled")
+            _interrupt_worker_thread(worker_thread, _ScriptTerminated)
+            try:
+                await asyncio.shield(asyncio.to_thread(worker_thread.join, 0.5))
+            except Exception:
+                pass
+            if worker_thread.is_alive():
+                _lingering_worker = worker_thread
+            try:
+                await asyncio.shield(
+                    asyncio.wait_for(
+                        asyncio.to_thread(_cleanup_script_context, ctx, "script_cancelled"),
+                        timeout=5.0,
+                    )
+                )
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            error_msg = f"{type(exc).__name__}: {exc}"
+            try:
+                await asyncio.to_thread(_cleanup_script_context, ctx, error_msg)
+            except Exception:
+                pass
         elapsed_ms = (_time.monotonic() - t0) * 1000
+
+    if missing_main:
+        return {"ok": False, "error": "script has no main(ctx) function"}
 
     # Git diff tracking (renamed from code_changes for clarity)
     git_diff = None
     if repo_path:
         from phone_pilot.core.code_changes import capture_code_changes
 
-        git_diff = capture_code_changes(
+        git_diff = await asyncio.to_thread(
+            capture_code_changes,
             repo_path=repo_path,
             description=change_description,
         )
@@ -260,6 +499,8 @@ async def phone_run_script(
         "stdout": stdout_buf.getvalue(),
         "elapsed_ms": round(elapsed_ms, 1),
     }
+    if timed_out:
+        response["timed_out"] = True
     if error_msg:
         response["error"] = error_msg
     if git_diff:

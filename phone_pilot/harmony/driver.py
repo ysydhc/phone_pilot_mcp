@@ -229,19 +229,50 @@ class HarmonyScreenDriver:
         return size
 
     def start_screenrecord(self, path: str, **kwargs) -> dict:
-        """Start screen recording via hmdriver2 or HDC uitest.
+        """Start screen recording via hmdriver2 or HDC uitest with max-duration timer.
 
         Returns dict with ``remote_path`` (on HarmonyOS, recording is
         managed by hmdriver2 or pulled from device upon stop).
         """
+        import threading
+        from phone_pilot.core import runtime_config
+
+        max_duration_s = runtime_config.get_max_record_duration_s(
+            kwargs.get("max_duration_s")
+        )
+        old_timer = getattr(self, "_record_timer", None)
+        if old_timer is not None:
+            try:
+                old_timer.cancel()
+            except Exception:
+                pass
+            self._record_timer = None
+        self._record_truncated = False
+
+        def _arm_timer() -> None:
+            if max_duration_s > 0:
+                def _auto_stop() -> None:
+                    self._record_truncated = True
+                    try:
+                        self.stop_screenrecord()
+                    except Exception:
+                        pass
+
+                t = threading.Timer(max_duration_s, _auto_stop)
+                t.daemon = True
+                t.start()
+                self._record_timer = t
+
         try:
             hm = _get_hm(self._serial)
             hm.screenrecord.start(path)
+            _arm_timer()
             return {
                 "ok": True,
                 "path": path,
                 "remote_path": path,
                 "engine": "hmdriver2",
+                "max_duration_s": max_duration_s,
             }
         except Exception as exc:
             logger.debug("hmdriver2 screenrecord failed, attempting HDC uitest fallback: %s", exc)
@@ -258,11 +289,13 @@ class HarmonyScreenDriver:
                 )
                 self._hdc_record_remote = remote_path
                 self._hdc_record_local = path
+                _arm_timer()
                 return {
                     "ok": True,
                     "path": path,
                     "remote_path": remote_path,
                     "engine": "hdc_uitest",
+                    "max_duration_s": max_duration_s,
                 }
             except Exception as hdc_exc:
                 return {
@@ -273,10 +306,22 @@ class HarmonyScreenDriver:
 
     def stop_screenrecord(self) -> dict:
         """Stop current screen recording."""
+        timer = getattr(self, "_record_timer", None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+            self._record_timer = None
+        truncated = bool(getattr(self, "_record_truncated", False))
+        self._record_truncated = False
         try:
             hm = _get_hm(self._serial)
             hm.screenrecord.stop()
-            return {"ok": True, "engine": "hmdriver2"}
+            res: dict = {"ok": True, "engine": "hmdriver2"}
+            if truncated:
+                res["truncated_by_max_duration"] = True
+            return res
         except Exception as exc:
             if getattr(self, "_hdc_record_remote", None):
                 try:
@@ -297,7 +342,10 @@ class HarmonyScreenDriver:
                         log_output=False,
                     )
                     self._hdc_record_remote = None
-                    return {"ok": True, "engine": "hdc_uitest"}
+                    res = {"ok": True, "engine": "hdc_uitest"}
+                    if truncated:
+                        res["truncated_by_max_duration"] = True
+                    return res
                 except Exception as hdc_exc:
                     return {"ok": False, "error": f"screenrecord_stop_failed: {exc}; HDC: {hdc_exc}"}
             return {"ok": False, "error": f"screenrecord_stop_failed: {exc}"}

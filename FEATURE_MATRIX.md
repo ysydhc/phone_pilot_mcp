@@ -1,6 +1,6 @@
 # PhonePilot 跨平台能力成熟度矩阵（Single Source of Truth）
 
-> **最后核验日期**：`2026-12-03` | **对应版本**：`v0.16.0`  
+> **最后核验日期**：`2026-12-09` | **对应版本**：`v0.17.0`  
 > **治理规则**：本文件是 `phone_pilot` 三端能力状态的**唯一权威事实源**（原 `phone_pilot/FEATURE_MATRIX.md` 已收敛指向本文件）。任何跨平台驱动、MCP 工具或现场复原能力的变更必须同步更新本表。
 
 ---
@@ -34,7 +34,7 @@
 | 设备连接探测与 10s 缓存 | `GA` | `Beta` | `Beta` | `Exp` | `adb devices` / `hdc list targets` / `simctl list` / `pmd3 usbmux list` |
 | `platform="auto"` 自动路由 | `GA` | `Beta` | `Beta` | `Exp` | `_resolve_device_serial` + `PHONE_PILOT_DEVICE_SERIAL` 环境变量优先绑定 |
 | 多 Agent 租约互斥锁 (`DeviceLease`) | `GA` | `GA` | `GA` | `GA` | 宿主机内核级 `fcntl.flock` + PID 存活探测 + TTL 过期自动回收，平台无关 |
-| 单机 UI 服务并发保护 | `GA` | `Beta` | `Beta` | `Beta` | 鸿蒙通过 `HarmonySessionLock` 保护单实例 `uitest`；iOS 通过 `wda_bridge` Session 复用、2.5s 防重连风暴冷却、三层目标防串台校验、独立端口转发及 `[SANDBOX_BLOCKED]` Fail-Fast 诊断 |
+| 单机 UI 服务并发保护 | `GA` | `Beta` | `GA` | `Beta` | 鸿蒙通过 `HarmonySessionLock` 保护单实例 `uitest`；iOS 通过 `wda_bridge` Session 复用、受控 `~/.cache/phone_pilot/wda/DerivedData`（零 `temporary-*` 堆积）、10MB 日志封顶、30m 空闲回收（联动 `DeviceLease` 租约保护）及孤儿 WDA 自动回收 |
 | 息屏唤醒与解锁 (`unlock`) | `GA` | `Beta` | `Beta` | `Exp` | 鸿蒙锁屏下系统拦截 AAMS，**Dump UI 前必须先解锁亮屏** |
 
 ### 2. UI 感知、快照缓存与多模态定位
@@ -72,7 +72,9 @@
 | 能力项 | Android | HarmonyOS | iOS Sim | iOS 真机 | 实现机制与前置边界 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | 截图与无 WDA 降级截图 | `GA` | `Beta` | `Beta` | `Exp` | iOS 在 WDA 未就绪时自动降级 `simctl io screenshot` / `pmd3` 并校验非空字节 |
-| 屏幕录制 (`start/stop_recording`) | `GA` | `Beta` | `Beta` | `Beta` | Android 支持 **170s 自动循环分段 + `ffmpeg` 无损拼接**突破 180s 限制；iOS 真机支持 WDA MJPEG 流 + `ffmpeg` 实时 H.264 录屏 |
+| 屏幕录制 (`start/stop_recording`) | `GA` | `Beta` | `GA` | `Beta` | 全端默认 `300s` 硬超时优雅熔断封装 MP4（`PHONE_PILOT_MAX_RECORD_S`）+ `python3 -S` 跨进程看门狗兜底宿主 `SIGKILL` 死后收口与 `pp-record-*` 清理；Android 支持 170s 分段拼接；iOS 真机支持 WDA MJPEG + `ffmpeg` |
+| 跑机产物配额与自动 GC (`storage_gc`) | `GA` | `GA` | `GA` | `GA` | `.run_active.json` 活跃信标 + `.keep` 保护 + 4 阶段回收（中断废目录 / 7 天 TTL / 单仓 1GB & 全局 2GB LRU 淘汰）+ `phone-pilot [runs\|cache] gc [--dry-run]` |
+| MCP 懒加载与生命周期内存治理 | `GA` | `GA` | `GA` | `GA` | `cv2`/`numpy`/`PIL` 等重型扩展 100% PEP 562 懒加载（冷启动零加载）+ `stdio` 私有 `CLOEXEC` FD 隔离 + 父进程死亡/`POLLHUP` 自毁看门狗 + 5m 空闲 `malloc_zone_pressure_relief` |
 | 日志捕获与序列断言 (`logcat_*`) | `GA` | `Beta` (`hilog`) | `Beta` (`simctl`) | `Beta` (`devicectl`/`pmd3`) | iOS 真机支持 `xcrun devicectl --console` 无 `<private>` 脱敏实时 `NSLog` 与 `pmd3 syslog --udid` 精确绑定；不支持 `clear_log`（请用 `logcat_mark` + `logcat_since` 时间点切片） |
 | 双端口本地 `MockServer`（含序列响应） | `GA` | `Beta` | `Beta` | `Exp` | 控制面与数据面隔离；支持 `responses` 顺序响应、`seq_group` 共享计数、POST Body 捕获与 `/media/*` HTTP Range |
 | Mock 反向代理隧道 (`ReverseManager`) | `GA` (`adb reverse`) | `Beta` (`hdc rport`) | `GA` (共享 localhost) | `Exp` (`IProxyManager`) | 鸿蒙采用 `hdc rport` 建连 + `hdc fport rm` 释放；iOS 模拟器直连 `127.0.0.1` 免转发 |

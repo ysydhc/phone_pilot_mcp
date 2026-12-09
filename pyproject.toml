@@ -1,6 +1,6 @@
 [project]
 name = "phone-pilot"
-version = "0.16.0"
+version = "0.17.0"
 description = "Multi-platform mobile automation via MCP - Control Android devices through AI agents"
 readme = "README.md"
 license = {text = "MIT"}
@@ -47,6 +47,7 @@ vision = ["langdetect>=1.0.9", "deep-translator>=1.11.4"]
 all = ["phone-pilot[harmony,ios,vision]"]
 
 [project.scripts]
+phone-pilot = "phone_pilot.cli:main"
 phone-pilot-mcp = "phone_pilot.cli:main"
 phone-pilot-call = "phone_pilot.mcp_call:main"
 phone-pilot-web = "phone_pilot.web:_cli"

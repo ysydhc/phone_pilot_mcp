@@ -1613,22 +1613,40 @@ def _restore_scene_ios(
     restore_t0 = time.monotonic()
     rec_tmp_mp4 = root / f".restore_tmp_{int(time.time())}.mp4"
     rec_proc = None
+    rec_guard = None
     try:
         try:
+            from phone_pilot.core import runtime_config
+            from phone_pilot.core.process_guard import RecorderGuardHandle
+
             subprocess.run(
                 ["pkill", "-INT", "-f", f"simctl io {device_serial} recordVideo"],
                 check=False,
                 timeout=3,
                 capture_output=True,
+                stdin=subprocess.DEVNULL,
             )
             time.sleep(0.3)
+            popen_grp: dict = {"process_group": 0} if os.name == "posix" else {}
             rec_proc = subprocess.Popen(
                 ["xcrun", "simctl", "io", device_serial, "recordVideo", "--codec=h264", "--force", str(rec_tmp_mp4)],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                **popen_grp,
+            )
+            max_dur = runtime_config.get_max_record_duration_s()
+            eff_dur = min(120.0, max_dur) if max_dur > 0 else 120.0
+            rec_guard = RecorderGuardHandle(
+                rec_proc,
+                expected_cmd="recordVideo",
+                max_duration_s=eff_dur,
+                orphan_guard=runtime_config.is_record_orphan_guard_enabled(),
+                cleanup_paths=[str(rec_tmp_mp4)],
             )
         except Exception:
             rec_proc = None
+            rec_guard = None
         # Step 2: force_stop
         if len(raw_actions) >= 1 and raw_actions[0].get("type") == "force_stop":
             s2_t0 = time.time()
@@ -1891,6 +1909,12 @@ def _restore_scene_ios(
                 except Exception:
                     pass
             rec_proc = None
+        if rec_guard is not None:
+            try:
+                rec_guard.close()
+            except Exception:
+                pass
+            rec_guard = None
 
         from phone_pilot.core.timeline_sync import build_synced_timeline
 
@@ -2012,6 +2036,11 @@ def _restore_scene_ios(
                     rec_proc.kill()
                 except Exception:
                     pass
+        if rec_guard is not None:
+            try:
+                rec_guard.close()
+            except Exception:
+                pass
         try:
             rec_tmp_mp4.unlink(missing_ok=True)
         except Exception:

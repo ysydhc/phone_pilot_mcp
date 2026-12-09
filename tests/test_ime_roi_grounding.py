@@ -17,7 +17,7 @@ from phone_pilot.extensions.vision.grounding import (
     clamp_roi,
 )
 from phone_pilot.ios.ui.automator import extract_keyboard_state
-from phone_pilot.mcp.server import phone_get_page_state, phone_ime_find, phone_vision_find
+from phone_pilot.mcp.server import phone_get_page_state, phone_ime_find
 from phone_pilot.mcp.tool_contracts import get_contract, validate_response
 from phone_pilot.script_api.find import find_ime_element, find_vision
 

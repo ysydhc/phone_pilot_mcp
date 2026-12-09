@@ -6,6 +6,7 @@ Contains ScriptContext (script runtime environment) and RetryExhausted (retry ex
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import sys
@@ -363,12 +364,22 @@ class ScriptContext:
     _mock_server: Any = field(
         default=None, repr=False
     )  # mock server handle / Mock 服务句柄
+    _cancelled: bool = field(default=False, repr=False)
+    _cancel_reason: str = field(default="", repr=False)
+    _teardown_depth: int = field(default=0, repr=False)
+
+    def cancel(self, reason: str = "script_cancelled") -> None:
+        """Mark context cancelled so subsequent device/recording calls abort immediately."""
+        self._cancelled = True
+        self._cancel_reason = reason or "script_cancelled"
 
     # ---- driver accessor ----
 
     @property
     def driver(self) -> DeviceDriver:
         """Return (and lazily create) the platform DeviceDriver."""
+        if self._cancelled and self._teardown_depth <= 0:
+            raise RuntimeError(self._cancel_reason or "script_cancelled")
         if self._driver is not None:
             return self._driver
         self._init_driver()
@@ -621,6 +632,8 @@ class ScriptContext:
         When done, call stop_record() to save to RunSession recordings_dir.
         If name empty, auto-generates (e.g. record_HHMMSS).
         """
+        if self._cancelled:
+            return {"ok": False, "error": self._cancel_reason or "script_cancelled"}
         if self._recording:
             return {"ok": False, "error": "already_recording"}
         if not name:
@@ -632,6 +645,12 @@ class ScriptContext:
             local_temporary = tempfile.TemporaryDirectory(
                 prefix="pp-record-local-", delete=False
             )
+            try:
+                (pathlib.Path(local_temporary.name) / ".owner.json").write_text(
+                    json.dumps({"pid": os.getpid()}), encoding="utf-8"
+                )
+            except OSError:
+                pass
             driver_path = str(
                 pathlib.Path(local_temporary.name).resolve() / "capture.mp4"
             )
@@ -648,12 +667,39 @@ class ScriptContext:
             result.get("path", "") if local_temporary and result.get("ok") else ""
         )
         if result.get("ok"):
+            if local_temporary:
+                drv_guard = getattr(self.driver.screen, "_record_guard", None)
+                if drv_guard is not None and hasattr(drv_guard, "register_cleanup_path"):
+                    try:
+                        drv_guard.register_cleanup_path(local_temporary.name)
+                    except Exception:
+                        pass
             self._recording = True
             self._record_name = name
             # 从 driver 返回值获取实际远程路径，不再硬编码 /sdcard/
             self._record_remote = result.get("remote_path", "")
+            self._register_recording_atexit()
             _runner_log(f"  [rec] 开始录屏 → {name}")
         return result
+
+    def _register_recording_atexit(self) -> None:
+        if getattr(self, "_atexit_registered", False):
+            return
+        self._atexit_registered = True
+        import atexit
+        import weakref
+
+        weak_self = weakref.ref(self)
+
+        def _cleanup_on_exit() -> None:
+            inst = weak_self()
+            if inst is not None and getattr(inst, "_recording", False):
+                try:
+                    inst.stop_record()
+                except Exception:
+                    pass
+
+        atexit.register(_cleanup_on_exit)
 
     def stop_record(self) -> dict:
         """停止录屏并自动 pull 到 RunSession 目录。
@@ -664,6 +710,13 @@ class ScriptContext:
         """
         if not self._recording:
             return {"ok": False, "error": "not_recording"}
+        self._teardown_depth += 1
+        try:
+            return self._stop_record_impl()
+        finally:
+            self._teardown_depth = max(0, self._teardown_depth - 1)
+
+    def _stop_record_impl(self) -> dict:
         result = self.driver.screen.stop_screenrecord()
         self._recording = False
         name = self._record_name
@@ -673,6 +726,10 @@ class ScriptContext:
 
         local_temporary = getattr(self, "_record_local_temporary", None)
         if local_temporary:
+            try:
+                (pathlib.Path(local_temporary.name) / ".owner.json").unlink(missing_ok=True)
+            except OSError:
+                pass
             capture = pathlib.Path(getattr(self, "_record_local_path", ""))
             try:
                 if not result.get("ok") or not self._session:
@@ -694,11 +751,19 @@ class ScriptContext:
                 local_temporary.cleanup()
                 self._record_local_temporary = None
             except Exception as error:
+                if capture.is_file() and capture.stat().st_size > 0:
+                    return dict(
+                        result,
+                        ok=False,
+                        error=str(error),
+                        retained_capture_path=str(capture),
+                    )
+                local_temporary.cleanup()
+                self._record_local_temporary = None
                 return dict(
                     result,
                     ok=False,
                     error=str(error),
-                    retained_capture_path=str(capture),
                 )
             return result
 
@@ -870,6 +935,8 @@ class ScriptContext:
         dict
             ``{"ok": True/False, "name": ..., "pid": ...}``
         """
+        if self._cancelled:
+            return {"ok": False, "error": self._cancel_reason or "script_cancelled"}
         if clear_before:
             try:
                 self.driver.clear_log()
@@ -895,6 +962,12 @@ class ScriptContext:
         # Python >=3.13: delete=False disables implicit cleanup, explicit cleanup
         # still runs on successful import or unsuccessful capture startup.
         temporary = tempfile.TemporaryDirectory(prefix="pp-log-", delete=False)
+        try:
+            (pathlib.Path(temporary.name) / ".owner.json").write_text(
+                json.dumps({"pid": os.getpid()}), encoding="utf-8"
+            )
+        except OSError:
+            pass
         driver_path = pathlib.Path(temporary.name).resolve() / "capture.txt"
 
         # Delegate to driver's platform-specific log capture
@@ -945,6 +1018,13 @@ class ScriptContext:
         """
         if not hasattr(self, "_logcat_processes"):
             return {"ok": False, "error": "no logcat running"}
+        self._teardown_depth += 1
+        try:
+            return self._stop_logcat_impl(name)
+        finally:
+            self._teardown_depth = max(0, self._teardown_depth - 1)
+
+    def _stop_logcat_impl(self, name: str = "") -> dict:
         procs = self._logcat_processes
 
         # Auto-resolve name if only one running
@@ -954,6 +1034,11 @@ class ScriptContext:
             return {"ok": False, "error": f"logcat '{name}' not found"}
 
         info = procs[name]
+        if info.get("temporary") is not None:
+            try:
+                (pathlib.Path(info["temporary"].name) / ".owner.json").unlink(missing_ok=True)
+            except OSError:
+                pass
         out_path = info["path"]
         driver_output_path = info.get("driver_output_path", str(out_path))
 
