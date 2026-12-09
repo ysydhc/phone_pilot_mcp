@@ -537,9 +537,24 @@ def is_wda_xctest_healthy(base_url: str, *, timeout_s: float = 2.5) -> tuple[boo
         with urllib.request.urlopen(req_src, timeout=timeout_s) as resp_src:
             if resp_src.status != 200:
                 return False, f"orphan_unattached_source_http_{resp_src.status}"
-            body = resp_src.read(4096)
-            if not body:
+            raw = resp_src.read()
+            if not raw:
                 return False, "orphan_unattached_empty_source"
+            try:
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                return True, "healthy"
+            val = payload.get("value") if isinstance(payload, dict) else None
+            if isinstance(val, dict):
+                if "error" in val or "traceback" in val:
+                    return False, f"orphan_unattached_w3c_error:{val.get('error', 'unknown')}"
+                if not any(k in val for k in ("type", "children", "frame", "rect", "bundleId", "tree")):
+                    return False, "orphan_unattached_empty_tree"
+            elif isinstance(val, str):
+                if "<XCUIElementType" not in val and '"type"' not in val:
+                    return False, "orphan_unattached_invalid_source_str"
+            else:
+                return False, "orphan_unattached_missing_value"
             return True, "healthy"
     except urllib.error.HTTPError as hexc:
         return False, f"orphan_unattached_source_http_{hexc.code}"
@@ -624,8 +639,8 @@ def build_wda_xctestrun(
             "IsUITestBundle": True,
             "IsXCTRunnerHostedTestBundle": True,
             "ProductModuleName": "WebDriverAgentRunner",
-            "SystemAttachmentLifetime": "deleteAlways",
-            "UserAttachmentLifetime": "deleteAlways",
+            "SystemAttachmentLifetime": "keepNever",
+            "UserAttachmentLifetime": "keepNever",
             "TestBundlePath": "__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest",
             "TestHostBundleIdentifier": "com.facebook.WebDriverAgentRunner.xctrunner",
             "TestHostPath": str(runner_p),
