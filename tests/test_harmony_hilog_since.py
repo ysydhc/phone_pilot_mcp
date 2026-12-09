@@ -11,7 +11,6 @@ Task 2.4 requirements verification:
 
 from __future__ import annotations
 
-import re
 import subprocess
 import sys
 from types import SimpleNamespace

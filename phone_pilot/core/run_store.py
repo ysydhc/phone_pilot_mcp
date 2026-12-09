@@ -222,6 +222,19 @@ class RunSession:
                 with folder.subdir(name, create=True):
                     pass
 
+        # Write active-run beacon so storage_gc never touches a live session
+        try:
+            _write_json(
+                run_dir / ".run_active.json",
+                {
+                    "pid": os.getpid(),
+                    "script_name": script_name,
+                    "started_at": session.started_at.isoformat(timespec="seconds"),
+                },
+            )
+        except Exception:
+            pass
+
         # Save git info (commit + dirty); diff in background thread
         _write_json(run_dir / "git_info.json", ginfo)
 
@@ -261,6 +274,13 @@ class RunSession:
             session._console_capture_path = normalize_trusted_aliases(
                 session._console_log_fh.name
             )
+            try:
+                cp = session._console_capture_path
+                (cp.parent / f"{cp.name}.owner.json").write_text(
+                    json.dumps({"pid": os.getpid()}), encoding="utf-8"
+                )
+            except OSError:
+                pass
             from phone_pilot.core.log import set_console_log_file
 
             set_console_log_file(session._console_log_fh)
@@ -268,7 +288,45 @@ class RunSession:
             session._console_capture_error = f"console initialization failed: {exc}"
             session._console_capture_incomplete = True
 
+        session._register_atexit_close()
         return session
+
+    def _register_atexit_close(self) -> None:
+        import atexit
+        import weakref
+
+        weak_self = weakref.ref(self)
+
+        def _on_exit() -> None:
+            inst = weak_self()
+            if inst is None:
+                return
+            if getattr(inst, "_console_log_fh", None) is not None:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+            inst._clear_active_beacon()
+
+        atexit.register(_on_exit)
+
+    def _clear_active_beacon(self) -> None:
+        beacon = self.run_dir / ".run_active.json"
+        if beacon.exists():
+            try:
+                with safe_directory(self.run_dir, writable=True) as folder:
+                    os.unlink(".run_active.json", dir_fd=folder.fd)
+            except Exception:
+                try:
+                    beacon.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        cp = self._console_capture_path
+        if cp is not None:
+            try:
+                (cp.parent / f"{cp.name}.owner.json").unlink(missing_ok=True)
+            except Exception:
+                pass
 
     # ---- Business acceptance (independent of tool counters / exit code) ----
 
@@ -487,6 +545,14 @@ class RunSession:
         except Exception:
             pass
 
+        self._clear_active_beacon()
+        try:
+            from phone_pilot.core.storage_gc import maybe_trigger_auto_gc
+
+            maybe_trigger_auto_gc(self.run_dir.parent.parent)
+        except Exception:
+            pass
+
         return meta_path
 
     def close(self) -> None:
@@ -549,6 +615,10 @@ class RunSession:
                 return
             self._console_capture_path = None
             self._console_capture_error = ""
+            try:
+                (capture.parent / f"{capture.name}.owner.json").unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------

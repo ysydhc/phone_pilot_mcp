@@ -24,9 +24,8 @@ from phone_pilot.core import run_store, storage
 from phone_pilot.core.telemetry.score_engine import TelemetryScoreEngine
 from phone_pilot.ios import wda_bridge
 from phone_pilot.ios.device import log_capture
-from phone_pilot.ios.driver import iOSDriver, iOSScreenDriver, iOSUIDriver
+from phone_pilot.ios.driver import iOSScreenDriver, iOSUIDriver
 from phone_pilot.ios.pmd import runner as pmd_runner
-from phone_pilot.ios.ui import automator
 from phone_pilot.script_api import popup_guard, runner as script_runner
 
 

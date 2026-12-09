@@ -9,7 +9,6 @@ from unittest.mock import patch
 from phone_pilot.core.device_lease import (
     DeviceLeaseManager,
     acquire_device_lock,
-    release_device_lock,
 )
 from phone_pilot.mcp._helpers import _resolve_device_serial, _with_device
 from phone_pilot.mcp._device_tools import (
@@ -29,9 +28,7 @@ class TestMcpDeviceLock(unittest.TestCase):
         self.serial = "mock-serial-123"
 
         # Patch global lease manager to use the temporary lock dir
-        import sys
-        import phone_pilot.core.device_lease
-        dl_mod = sys.modules["phone_pilot.core.device_lease"]
+        import phone_pilot.core.device_lease as dl_mod
         self.mgr = DeviceLeaseManager(lock_dir=self.test_dir)
         self.orig_mgr = dl_mod._lease_manager
         dl_mod._lease_manager = self.mgr

@@ -18,18 +18,37 @@ from phone_pilot.mcp._helpers import (
     _resolve_device_serial,
     _make_script_context,
 )
-from phone_pilot.script_api.runner import scroll_to_find
-from phone_pilot.script_api.popup_guard import PopupGuard
-from phone_pilot.script_api.find import (
-    find_text,
-    find_vision,
-    find_ime_element,
-    get_ime_state,
-    vision_scan,
-    perform_element_action,
-)
-from phone_pilot.script_api.actions import launch_from_home
-from phone_pilot.script_api.context import RetryExhausted
+
+_LAZY_SCRIPT_SYMS = {
+    "scroll_to_find": ("phone_pilot.script_api.runner", "scroll_to_find"),
+    "PopupGuard": ("phone_pilot.script_api.popup_guard", "PopupGuard"),
+    "find_text": ("phone_pilot.script_api.find", "find_text"),
+    "find_vision": ("phone_pilot.script_api.find", "find_vision"),
+    "find_ime_element": ("phone_pilot.script_api.find", "find_ime_element"),
+    "get_ime_state": ("phone_pilot.script_api.find", "get_ime_state"),
+    "vision_scan": ("phone_pilot.script_api.find", "vision_scan"),
+    "perform_element_action": ("phone_pilot.script_api.find", "perform_element_action"),
+    "launch_from_home": ("phone_pilot.script_api.actions", "launch_from_home"),
+    "RetryExhausted": ("phone_pilot.script_api.context", "RetryExhausted"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_SCRIPT_SYMS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod = importlib.import_module(target[0])
+    val = getattr(mod, target[1])
+    globals()[name] = val
+    return val
+
+
+def _sym(name: str):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 
 # =============================================================================
@@ -55,7 +74,7 @@ def _phone_scroll_to_find_sync(
         return err
     try:
         ctx = _make_script_context(resolved, plat)
-        elem = scroll_to_find(
+        elem = _sym("scroll_to_find")(
             ctx,
             text,
             direction=direction,
@@ -86,13 +105,13 @@ def _phone_scroll_to_find_sync(
             "device_serial": resolved,
             "platform": plat,
         }
-    except RetryExhausted as e:
-        return {
-            "ok": False,
-            "error": str(e),
-            "device_serial": resolved,
-        }
     except Exception as e:
+        if type(e).__name__ == "RetryExhausted" or isinstance(e, _sym("RetryExhausted")):
+            return {
+                "ok": False,
+                "error": str(e),
+                "device_serial": resolved,
+            }
         return {"ok": False, "error": str(e), "device_serial": resolved}
 
 
@@ -290,7 +309,7 @@ def _phone_dismiss_popup_sync(
         return err
     try:
         ctx = _make_script_context(resolved, plat)
-        guard = PopupGuard(ctx)
+        guard = _sym("PopupGuard")(ctx)
         detail = guard.check_and_dismiss()
         return {
             "ok": True,
@@ -345,7 +364,7 @@ def _phone_smart_find_sync(
         return err
     try:
         ctx = _make_script_context(resolved, plat)
-        elem = find_text(
+        elem = _sym("find_text")(
             ctx,
             text,
             use_ocr=use_ocr,
@@ -355,8 +374,8 @@ def _phone_smart_find_sync(
         )
         # 首次未找到且启用弹窗重试时，尝试关闭弹窗再查找 / Retry after dismiss if not found
         if elem is None and try_dismiss_popup:
-            PopupGuard(ctx).check_and_dismiss()
-            elem = find_text(
+            _sym("PopupGuard")(ctx).check_and_dismiss()
+            elem = _sym("find_text")(
                 ctx,
                 text,
                 use_ocr=use_ocr,
@@ -461,9 +480,9 @@ def _phone_vision_find_sync(
         ctx = _make_script_context(resolved, plat)
         roi_arg = roi.strip() if isinstance(roi, str) else roi
         if roi_arg:
-            elem = find_vision(ctx, prompt, roi=roi_arg, use_cache=use_cache, client=client)
+            elem = _sym("find_vision")(ctx, prompt, roi=roi_arg, use_cache=use_cache, client=client)
         else:
-            elem = find_vision(ctx, prompt, use_cache=use_cache, client=client)
+            elem = _sym("find_vision")(ctx, prompt, use_cache=use_cache, client=client)
         if elem:
             center = (
                 elem.center()
@@ -498,7 +517,7 @@ def _phone_vision_find_sync(
             if not eff_action and tap:
                 eff_action = "tap"
             if eff_action and center:
-                act_res = perform_element_action(ctx, center, action=eff_action, bounds=bounds)
+                act_res = _sym("perform_element_action")(ctx, center, action=eff_action, bounds=bounds)
                 res["action_result"] = act_res
                 if eff_action == "tap":
                     res["tapped"] = bool(act_res.get("ok"))
@@ -578,7 +597,7 @@ def _phone_vision_scan_sync(
                 "platform": plat,
             }
         ctx = _make_script_context(resolved, plat)
-        res = vision_scan(
+        res = _sym("vision_scan")(
             ctx,
             roi=roi.strip() if isinstance(roi, str) else roi,
             max_elements=max_elements,
@@ -649,7 +668,7 @@ def _phone_ime_find_sync(
             }
 
         ctx = _make_script_context(resolved, plat)
-        elem = find_ime_element(
+        elem = _sym("find_ime_element")(
             ctx,
             prompt,
             client=client,
@@ -671,7 +690,7 @@ def _phone_ime_find_sync(
                 elem, "text", str(elem)
             )
             meta = getattr(elem, "meta", None) or {}
-            ime_state = meta.get("ime") if isinstance(meta, dict) and meta.get("ime") is not None else get_ime_state(ctx)
+            ime_state = meta.get("ime") if isinstance(meta, dict) and meta.get("ime") is not None else _sym("get_ime_state")(ctx)
             res: dict = {
                 "ok": True,
                 "center": list(center) if center else None,
@@ -688,12 +707,12 @@ def _phone_ime_find_sync(
             if not eff_action and tap:
                 eff_action = "tap"
             if eff_action and center:
-                act_res = perform_element_action(ctx, center, action=eff_action, bounds=bounds)
+                act_res = _sym("perform_element_action")(ctx, center, action=eff_action, bounds=bounds)
                 res["action_result"] = act_res
                 if eff_action == "tap":
                     res["tapped"] = bool(act_res.get("ok"))
             return res
-        ime_state = get_ime_state(ctx)
+        ime_state = _sym("get_ime_state")(ctx)
         return {
             "ok": False,
             "error": "not_found",
@@ -758,7 +777,7 @@ def _phone_launch_from_home_sync(
         return err
     try:
         ctx = _make_script_context(resolved, plat)
-        return launch_from_home(ctx, query)
+        return _sym("launch_from_home")(ctx, query)
     except Exception as e:
         return {"ok": False, "error": str(e), "device_serial": resolved}
 

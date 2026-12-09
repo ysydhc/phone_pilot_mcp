@@ -504,12 +504,19 @@ class DeviceLeaseManager:
             return {"ok": False, "error": str(e), "device_serial": serial}
 
 
-# Global singleton instance
-_lease_manager = DeviceLeaseManager()
+# Global singleton instance (lazily initialized on first call to avoid import-time disk I/O)
+_lease_manager: Optional[DeviceLeaseManager] = None
+
+
+def _get_lease_manager() -> DeviceLeaseManager:
+    global _lease_manager
+    if _lease_manager is None:
+        _lease_manager = DeviceLeaseManager()
+    return _lease_manager
 
 
 def get_device_lock_status(serial: str) -> dict[str, Any]:
-    return _lease_manager.get_lock_status(serial)
+    return _get_lease_manager().get_lock_status(serial)
 
 
 def acquire_device_lock(
@@ -520,7 +527,7 @@ def acquire_device_lock(
     wait_timeout_s: float = 0.0,
     holder_name: Optional[str] = None,
 ) -> dict[str, Any]:
-    return _lease_manager.acquire_lock(
+    return _get_lease_manager().acquire_lock(
         serial=serial,
         session_id=session_id,
         purpose=purpose,
@@ -535,7 +542,7 @@ def release_device_lock(
     session_id: Optional[str] = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    return _lease_manager.release_lock(
+    return _get_lease_manager().release_lock(
         serial=serial, session_id=session_id, force=force
     )
 
@@ -545,7 +552,7 @@ def renew_device_lock(
     session_id: str,
     ttl_s: float = 120.0,
 ) -> dict[str, Any]:
-    return _lease_manager.renew_lock(serial=serial, session_id=session_id, ttl_s=ttl_s)
+    return _get_lease_manager().renew_lock(serial=serial, session_id=session_id, ttl_s=ttl_s)
 
 
 @contextmanager

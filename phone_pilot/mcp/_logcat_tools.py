@@ -9,7 +9,7 @@ from pathlib import Path
 
 from phone_pilot.mcp.server import mcp
 from phone_pilot.mcp._helpers import get_driver, _resolve_device_serial
-from phone_pilot.mcp._state import _state_lock, _logcat_state
+from phone_pilot.mcp._state import _state_lock, _logcat_state, _logcat_driver_cache
 
 
 def _phone_start_logcat_sync(
@@ -64,6 +64,18 @@ def _phone_start_logcat_sync(
 
         with _state_lock:
             _logcat_state[resolved_serial] = output_path
+            _logcat_driver_cache[resolved_serial] = driver
+        try:
+            import json
+            import os
+
+            out_p = Path(output_path)
+            (out_p.parent / f"{out_p.name}.active.json").write_text(
+                json.dumps({"pid": os.getpid(), "started_at": int(time.time())}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
         return {
             "ok": True,
             "path": output_path,
@@ -139,7 +151,9 @@ def _phone_stop_logcat_sync(
 
     try:
         plat = resolved_platform or "android"
-        driver = get_driver(resolved_serial, plat)
+        with _state_lock:
+            cached_drv = _logcat_driver_cache.get(resolved_serial)
+        driver = cached_drv or get_driver(resolved_serial, plat)
         result = driver.stop_log_capture(path)
         result["device_serial"] = resolved_serial
         result["path"] = path
@@ -151,6 +165,12 @@ def _phone_stop_logcat_sync(
             with _state_lock:
                 if _logcat_state.get(resolved_serial) == path:
                     _logcat_state.pop(resolved_serial, None)
+                    _logcat_driver_cache.pop(resolved_serial, None)
+            try:
+                out_p = Path(path)
+                (out_p.parent / f"{out_p.name}.active.json").unlink(missing_ok=True)
+            except OSError:
+                pass
         return result
     except Exception as e:
         return {

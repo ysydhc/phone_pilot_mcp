@@ -6,15 +6,41 @@ cognitive graph navigation, and ad format verification.
 
 from __future__ import annotations
 
-from phone_pilot.core.guard.freshness_checker import check_freshness
+from typing import TYPE_CHECKING
+
 from phone_pilot.core.log import _log
-from phone_pilot.core.ui.explorer import AppExplorer
-from phone_pilot.core.ui.graph import UIKnowledgeGraph
-from phone_pilot.core.ui.navigator import UINavigator
-from phone_pilot.core.ui.projection import project_page_state
 from phone_pilot.mcp._helpers import _resolve_device_serial, _with_device, get_driver
 from phone_pilot.mcp._page_state_tools import phone_get_page_state
 from phone_pilot.mcp.server import mcp
+
+if TYPE_CHECKING:
+    from phone_pilot.core.ui.graph import UIKnowledgeGraph
+
+_LAZY_EVOLUTION_SYMS = {
+    "check_freshness": ("phone_pilot.core.guard.freshness_checker", "check_freshness"),
+    "AppExplorer": ("phone_pilot.core.ui.explorer", "AppExplorer"),
+    "UIKnowledgeGraph": ("phone_pilot.core.ui.graph", "UIKnowledgeGraph"),
+    "UINavigator": ("phone_pilot.core.ui.navigator", "UINavigator"),
+    "project_page_state": ("phone_pilot.core.ui.projection", "project_page_state"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_EVOLUTION_SYMS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod = importlib.import_module(target[0])
+    val = getattr(mod, target[1])
+    globals()[name] = val
+    return val
+
+
+def _evo(name: str):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 __all__ = [
     "phone_check_freshness",
@@ -57,7 +83,7 @@ async def phone_check_freshness(
             _log(f"[phone_check_freshness] driver resolution skipped: {exc}")
 
     try:
-        report = check_freshness(
+        report = _evo("check_freshness")(
             source_dir=source_dir if source_dir else None,
             binary_path=binary_path if binary_path else None,
             package_name=package_name,
@@ -111,7 +137,7 @@ async def phone_get_focused_state(
                 }
             return raw_state
 
-        projected = project_page_state(
+        projected = _evo("project_page_state")(
             raw_state,
             focus=focus,
             max_elements=max_elements,
@@ -149,12 +175,13 @@ async def phone_navigate_to(
         }
 
     try:
+        graph_cls = _evo("UIKnowledgeGraph")
         if graph_data is not None:
-            ui_graph = UIKnowledgeGraph.load_graph_json(graph_data)
+            ui_graph = graph_cls.load_graph_json(graph_data)
         elif graph_path:
-            ui_graph = UIKnowledgeGraph.load_graph_json(graph_path)
+            ui_graph = graph_cls.load_graph_json(graph_path)
         else:
-            ui_graph = UIKnowledgeGraph()
+            ui_graph = graph_cls()
 
         driver = None
         if device_serial or current_state is None:
@@ -167,7 +194,7 @@ async def phone_navigate_to(
             except Exception as exc:
                 _log(f"[phone_navigate_to] driver resolution skipped: {exc}")
 
-        navigator = UINavigator(ui_graph, driver=driver)
+        navigator = _evo("UINavigator")(ui_graph, driver=driver)
         res = navigator.navigate_to(
             target_node_id,
             current_state=current_state,
@@ -248,6 +275,7 @@ async def phone_explore_app(
     One-click heuristic exploration of an app: roam clickable paths, build UIKnowledgeGraph, and generate Mermaid/Mindmap.
     """
     def _run_exploration(resolved_serial: str, resolved_platform: str) -> dict:
+        explorer_cls = _evo("AppExplorer")
         driver = get_driver(resolved_serial, resolved_platform or "android")
 
         if package_or_bundle and hasattr(driver, "app"):
@@ -261,7 +289,7 @@ async def phone_explore_app(
                             launch_result = fn(package_or_bundle, None)
                         else:
                             launch_result = fn(package_or_bundle)
-                        if AppExplorer._action_succeeded(launch_result):
+                        if explorer_cls._action_succeeded(launch_result):
                             launched = True
                             break
                     except Exception as exc:
@@ -271,7 +299,7 @@ async def phone_explore_app(
             if not launched:
                 return {"ok": False, "error": "target_app_launch_failed"}
 
-        explorer = AppExplorer(
+        explorer = explorer_cls(
             driver=driver,
             target_package=package_or_bundle or None,
             lock_package=lock_package,
@@ -321,11 +349,12 @@ async def phone_record_transition(
     try:
         import pathlib
 
+        graph_cls = _evo("UIKnowledgeGraph")
         ui_graph: UIKnowledgeGraph
         if graph_path and pathlib.Path(graph_path).expanduser().exists():
-            ui_graph = UIKnowledgeGraph.load_graph_json(graph_path)
+            ui_graph = graph_cls.load_graph_json(graph_path)
         else:
-            ui_graph = UIKnowledgeGraph()
+            ui_graph = graph_cls()
 
         driver = None
         if device_serial or (from_state is None and to_state is None):
@@ -384,12 +413,13 @@ async def phone_save_ui_graph(
     try:
         import pathlib
 
+        graph_cls = _evo("UIKnowledgeGraph")
         if graph_data:
-            ui_graph = UIKnowledgeGraph.load_graph_json(graph_data)
+            ui_graph = graph_cls.load_graph_json(graph_data)
         elif pathlib.Path(path).expanduser().exists():
-            ui_graph = UIKnowledgeGraph.load_graph_json(path)
+            ui_graph = graph_cls.load_graph_json(path)
         else:
-            ui_graph = UIKnowledgeGraph()
+            ui_graph = graph_cls()
         ui_graph.export_graph_json(path)
         return {
             "ok": True,
@@ -412,10 +442,11 @@ async def phone_load_ui_graph(
     Load UIKnowledgeGraph from file or dict, returning Mermaid markup and mindmap tree structure.
     """
     try:
+        graph_cls = _evo("UIKnowledgeGraph")
         if graph_data:
-            ui_graph = UIKnowledgeGraph.load_graph_json(graph_data)
+            ui_graph = graph_cls.load_graph_json(graph_data)
         elif path:
-            ui_graph = UIKnowledgeGraph.load_graph_json(path)
+            ui_graph = graph_cls.load_graph_json(path)
         else:
             return {"ok": False, "error": "either path or graph_data must be provided"}
 

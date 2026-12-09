@@ -7,12 +7,7 @@ from typing import Optional
 from unittest.mock import MagicMock, patch
 
 from phone_pilot.script_api.popup_guard import (
-    DEFAULT_RULES,
     PopupGuard,
-    PopupRule,
-    _DIALOG_CLASS_PATTERNS,
-    _DIALOG_RESOURCE_IDS,
-    _DIALOG_WINDOW_PATTERNS_HARMONY,
 )
 
 

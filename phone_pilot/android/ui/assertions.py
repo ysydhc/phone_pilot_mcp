@@ -27,14 +27,20 @@ from phone_pilot.android.ui.query import element_exists_impl, element_query_impl
 from phone_pilot.android.adb.logcat import dump_logcat
 from phone_pilot.core.storage import now_dirname, recordings_root, safe_name
 from phone_pilot.android.adb.screenshot import save_screenshot_png
-from phone_pilot.extensions.diff.screenshot import (
-    assert_screenshot_match as _assert_screenshot_match_impl,
-)
 from phone_pilot.android.ui.automator import (
     dump_ui_xml,
     parse_uiautomator_nodes,
     find_nodes,
 )
+
+
+def __getattr__(name: str):
+    if name == "_assert_screenshot_match_impl":
+        from phone_pilot.extensions.diff.screenshot import assert_screenshot_match
+
+        globals()[name] = assert_screenshot_match
+        return assert_screenshot_match
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _save_evidence(
@@ -825,7 +831,10 @@ def assert_impl(
     elif assertion_type == "screenshot_match":
         if not baseline_path:
             return {"ok": False, "error": "baseline_path_required", "passed": False}
-        return _assert_screenshot_match_impl(
+        fn = globals().get("_assert_screenshot_match_impl") or __getattr__(
+            "_assert_screenshot_match_impl"
+        )
+        return fn(
             device_serial=device_serial,
             baseline_path=baseline_path,
             similarity_threshold=similarity_threshold,

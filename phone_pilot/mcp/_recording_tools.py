@@ -57,18 +57,30 @@ def _phone_start_recording_sync(
         ts = int(time.time())
         local_path = Path(out_dir) / "recordings" / f"{name}_{ts}.mp4"
         local_path.parent.mkdir(parents=True, exist_ok=True)
+        beacon_path = local_path.parent / f"{local_path.name}.active.json"
 
         driver = get_driver(resolved_serial, resolved_platform or "android")
 
         # iOS 直接录制到主机路径（无设备端文件、无需 pull）；Android 录到设备再 pull。
         host_side = resolved_platform == "ios"
         if host_side:
+            try:
+                import json
+                import os
+
+                beacon_path.write_text(
+                    json.dumps({"pid": os.getpid(), "started_at": ts}),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
             result = driver.screen.start_screenrecord(path=str(local_path))
         else:
             remote_filename = f"phone_pilot_rec_{ts}.mp4"
             result = driver.screen.start_screenrecord(path=remote_filename)
 
         if not result.get("ok"):
+            beacon_path.unlink(missing_ok=True)
             return {
                 "ok": False,
                 "error": result.get("error", "start_screenrecord_failed"),
@@ -78,10 +90,21 @@ def _phone_start_recording_sync(
             remote_path = None
         else:
             remote_path = result.get("remote_path") or f"/sdcard/{remote_filename}"
+            try:
+                import json
+                import os
+
+                beacon_path.write_text(
+                    json.dumps({"pid": os.getpid(), "started_at": ts}),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
         with _state_lock:
             _recording_state[resolved_serial] = {
                 "remote_path": remote_path,
                 "local_path": str(local_path),
+                "beacon_path": str(beacon_path),
                 "host_side": host_side,
             }
             _recording_driver_cache[resolved_serial] = driver
@@ -238,6 +261,9 @@ def _phone_stop_recording_sync(device_serial: Optional[str], platform: str) -> d
         if not state.get("host_side"):
             driver.pull_file(state["remote_path"], state["local_path"])
             driver.remove_remote_file(state["remote_path"])
+        beacon_raw = state.get("beacon_path")
+        if beacon_raw:
+            Path(beacon_raw).unlink(missing_ok=True)
         with _state_lock:
             _recording_status.pop(resolved_serial, None)
 

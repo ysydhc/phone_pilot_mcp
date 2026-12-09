@@ -315,7 +315,6 @@ def extract_keyboard_state(
                 # Walk ancestors from nearest to farthest to find the enclosing keyboard container
                 for anc in reversed(ancestors):
                     ar = anc.get("rect", {}) or {}
-                    ax = float(ar.get("x", 0) or 0)
                     ay = float(ar.get("y", 0) or 0)
                     aw = float(ar.get("width", 0) or 0)
                     ah = float(ar.get("height", 0) or 0)

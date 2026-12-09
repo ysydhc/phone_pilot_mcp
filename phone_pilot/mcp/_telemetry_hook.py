@@ -13,10 +13,42 @@ from __future__ import annotations
 
 import functools
 import inspect
+import threading
 import time
 from typing import Any
 
 from phone_pilot.core.telemetry.score_engine import record_tool_telemetry
+
+_activity_lock = threading.Lock()
+_last_tool_activity_ts: float = time.monotonic()
+_inflight_tool_calls: int = 0
+
+
+def touch_mcp_activity() -> None:
+    """Update last MCP tool activity monotonic timestamp."""
+    global _last_tool_activity_ts
+    with _activity_lock:
+        _last_tool_activity_ts = time.monotonic()
+
+
+def get_mcp_activity_snapshot() -> tuple[float, int]:
+    """Return ``(last_activity_monotonic, inflight_tool_calls)``."""
+    with _activity_lock:
+        return _last_tool_activity_ts, _inflight_tool_calls
+
+
+def _enter_tool_call() -> None:
+    global _last_tool_activity_ts, _inflight_tool_calls
+    with _activity_lock:
+        _last_tool_activity_ts = time.monotonic()
+        _inflight_tool_calls += 1
+
+
+def _exit_tool_call() -> None:
+    global _last_tool_activity_ts, _inflight_tool_calls
+    with _activity_lock:
+        _last_tool_activity_ts = time.monotonic()
+        _inflight_tool_calls = max(0, _inflight_tool_calls - 1)
 
 EXCLUDED_TOOLS: frozenset[str] = frozenset({
     "phone_discover_tools",
@@ -197,34 +229,39 @@ def install_telemetry_hook(mcp_server: Any) -> None:
 
         def wrapping_decorator(fn):
             tool_name = getattr(fn, "__name__", "")
-            if tool_name in EXCLUDED_TOOLS:
-                return decorator(fn)
+            excluded = tool_name in EXCLUDED_TOOLS
 
             if inspect.iscoroutinefunction(fn):
 
                 @functools.wraps(fn)
                 async def async_wrapper(*a, **kw):
+                    _enter_tool_call()
                     t0 = time.time()
                     try:
                         result = await fn(*a, **kw)
                         return result
                     finally:
-                        lat = round((time.time() - t0) * 1000, 1)
-                        res_val = locals().get("result")
-                        _record_call_telemetry(tool_name, kw, res_val, lat)
+                        _exit_tool_call()
+                        if not excluded:
+                            lat = round((time.time() - t0) * 1000, 1)
+                            res_val = locals().get("result")
+                            _record_call_telemetry(tool_name, kw, res_val, lat)
 
                 return decorator(async_wrapper)
 
             @functools.wraps(fn)
             def sync_wrapper(*a, **kw):
+                _enter_tool_call()
                 t0 = time.time()
                 try:
                     result = fn(*a, **kw)
                     return result
                 finally:
-                    lat = round((time.time() - t0) * 1000, 1)
-                    res_val = locals().get("result")
-                    _record_call_telemetry(tool_name, kw, res_val, lat)
+                    _exit_tool_call()
+                    if not excluded:
+                        lat = round((time.time() - t0) * 1000, 1)
+                        res_val = locals().get("result")
+                        _record_call_telemetry(tool_name, kw, res_val, lat)
 
             return decorator(sync_wrapper)
 

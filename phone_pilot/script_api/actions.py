@@ -14,12 +14,6 @@ from phone_pilot.core.ui import UIElement
 from phone_pilot.core.log import _log as _runner_log
 from phone_pilot.core import ui_snapshot_cache
 from phone_pilot.core.storage import recordings_root
-
-
-def _fallback_recordings_root(ctx: ScriptContext) -> pathlib.Path:
-    """Resolve fallback recordings directory safely without dirtying external Git repos."""
-    return recordings_root(getattr(ctx, "recordings_dir", None) or ctx.out_dir)
-
 from .context import ScriptContext
 from ._helpers import (
     _get_screen_size,
@@ -30,6 +24,11 @@ from ._helpers import (
     _get_current_focus,
     _ensure_out_dir,
 )
+
+
+def _fallback_recordings_root(ctx: ScriptContext) -> pathlib.Path:
+    """Resolve fallback recordings directory safely without dirtying external Git repos."""
+    return recordings_root(getattr(ctx, "recordings_dir", None) or ctx.out_dir)
 
 
 # ---------------------------------------------------------------------------

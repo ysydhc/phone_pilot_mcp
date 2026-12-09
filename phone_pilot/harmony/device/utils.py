@@ -13,7 +13,7 @@ import logging
 import re
 import shlex
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Optional
 
 from phone_pilot.harmony.hdc.runner import HdcCommandRunner
 from phone_pilot.harmony.hdc.utils import hdc_prefix

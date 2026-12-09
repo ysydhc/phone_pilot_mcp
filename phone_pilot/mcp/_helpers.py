@@ -4,13 +4,38 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from phone_pilot.core.protocols import DeviceDriver
-from phone_pilot.core.skills import DeviceSkills
-from phone_pilot.android.driver import AndroidDriver
-from phone_pilot.harmony.driver import HarmonyDriver
-from phone_pilot.script_api.context import ScriptContext
+
+if TYPE_CHECKING:
+    from phone_pilot.core.skills import DeviceSkills
+    from phone_pilot.script_api.context import ScriptContext
+
+_LAZY_HELPERS = {
+    "DeviceSkills": ("phone_pilot.core.skills", "DeviceSkills"),
+    "AndroidDriver": ("phone_pilot.android.driver", "AndroidDriver"),
+    "HarmonyDriver": ("phone_pilot.harmony.driver", "HarmonyDriver"),
+    "ScriptContext": ("phone_pilot.script_api.context", "ScriptContext"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_HELPERS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod = importlib.import_module(target[0])
+    val = getattr(mod, target[1])
+    globals()[name] = val
+    return val
+
+
+def _lazy_helper(name: str):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 _SCAN_CACHE_TTL_S: float = 10.0
 _scan_cache: dict[str, tuple[float, list[str]]] = {}
@@ -51,19 +76,19 @@ def get_driver(device_serial: str, platform: str = "auto") -> DeviceDriver:
 
             return create_driver(device_serial, "auto")
     if plat == "android":
-        return AndroidDriver(device_serial)
+        return _lazy_helper("AndroidDriver")(device_serial)
     if plat == "ios":
         from phone_pilot.ios.driver import iOSDriver
 
         return iOSDriver(device_serial)
     if plat == "harmony":
-        return HarmonyDriver(device_serial)
+        return _lazy_helper("HarmonyDriver")(device_serial)
     raise ValueError(f"Unknown platform: {platform}")
 
 
 def get_skills(device_serial: str, platform: str = "auto") -> DeviceSkills:
     """Get a DeviceSkills instance for the given device."""
-    return DeviceSkills(get_driver(device_serial, platform))
+    return _lazy_helper("DeviceSkills")(get_driver(device_serial, platform))
 
 
 def _resolve_driver_and_platform(
@@ -99,7 +124,7 @@ def _resolve_driver_and_platform(
 
 def _make_script_context(device_serial: str, platform: str) -> ScriptContext:
     """Build minimal ScriptContext for MCP single-call usage."""
-    return ScriptContext(
+    return _lazy_helper("ScriptContext")(
         device_serial=device_serial,
         platform=platform,
         auto_log=False,

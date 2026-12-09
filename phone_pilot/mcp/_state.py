@@ -19,6 +19,8 @@ _recording_status: dict[str, dict] = {}
 
 # Per-device logcat output path
 _logcat_state: dict[str, str] = {}
+# Cache driver used during logcat capture so stop/teardown uses the same instance
+_logcat_driver_cache: dict[str, Any] = {}
 
 # ---------------------------------------------------------------------------
 # Mock server state — single global instance

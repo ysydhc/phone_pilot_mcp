@@ -13,7 +13,7 @@ import inspect
 import textwrap
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional, Sequence, Type, Union
+from typing import Any, Callable, Optional, Sequence, Type, Union
 
 
 # ---------------------------------------------------------------------------
@@ -319,7 +319,6 @@ class PageFlowAssembler:
     def run(self, ctx: Any) -> dict:
         """在当前 Python 环境下顺序执行装配的测试流。"""
         results: list[dict] = []
-        current_page_inst: Optional[PageNode] = None
 
         t_start = time.monotonic()
         for idx, step in enumerate(self._steps):
@@ -371,7 +370,6 @@ class PageFlowAssembler:
                         "error": f"步骤 [{step_name}] 执行后未成功跳转至目标页: {next_inst.page_name}",
                         "steps_completed": results,
                     }
-                current_page_inst = next_inst
 
         total_elapsed = round((time.monotonic() - t_start) * 1000, 1)
         return {
