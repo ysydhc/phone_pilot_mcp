@@ -26,6 +26,26 @@ from typing import Any, Callable
 logger = logging.getLogger("phone_pilot.vision.visual_oracle")
 
 
+def _read_local_dotenv() -> dict[str, str]:
+    """Read key=value pairs from repo-root .env without external dependencies."""
+    from pathlib import Path
+
+    env_path = Path(__file__).resolve().parents[3] / ".env"
+    if not env_path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        return {}
+    return out
+
+
 @dataclass
 class VisualOracleConfig:
     """Configuration for VLM Visual Acceptance Oracle."""
@@ -39,29 +59,34 @@ class VisualOracleConfig:
 
     @classmethod
     def from_env(cls) -> VisualOracleConfig:
-        """Load VLM config from PHONE_PILOT_VISION_* with OPENAI_* fallback."""
+        """Load VLM config from PHONE_PILOT_VISION_* / .env with OPENAI_* fallback."""
+        dotenv_vals = _read_local_dotenv()
+
+        def _get(key: str) -> str:
+            return os.environ.get(key, "").strip() or dotenv_vals.get(key, "").strip()
+
         env_enabled = os.environ.get("PHONE_PILOT_VISION_ENABLED")
+        if env_enabled is None and "PHONE_PILOT_VISION_ENABLED" in dotenv_vals:
+            env_enabled = dotenv_vals["PHONE_PILOT_VISION_ENABLED"]
         enabled: bool | None = None
         if env_enabled is not None:
             enabled = env_enabled.strip().lower() in ("1", "true", "yes", "on")
 
-        api_key = os.environ.get("PHONE_PILOT_VISION_API_KEY", "").strip() or None
-        base_url = os.environ.get("PHONE_PILOT_VISION_BASE_URL", "").strip()
-        model = os.environ.get("PHONE_PILOT_VISION_MODEL", "").strip()
+        api_key = _get("PHONE_PILOT_VISION_API_KEY") or _get("OPENAI_API_KEY") or None
+        base_url = (
+            _get("PHONE_PILOT_VISION_BASE_URL")
+            or _get("GATEWAY_BASE_URL")
+            or _get("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        )
+        model = (
+            _get("PHONE_PILOT_VISION_MODEL")
+            or _get("OPENAI_VISION_MODEL")
+            or _get("GATEWAY_VISION_MODEL")
+            or "gpt-4o"
+        )
 
-        if not api_key:
-            api_key = os.environ.get("OPENAI_API_KEY", "").strip() or None
-        if not base_url:
-            base_url = (
-                os.environ.get("OPENAI_BASE_URL", "").strip()
-                or "https://api.openai.com/v1"
-            )
-        if not model:
-            model = os.environ.get("OPENAI_VISION_MODEL", "").strip()
-        if not model:
-            model = "gbu-gemini-3.8-flash" if "gburouter" in base_url else "gpt-4o"
-
-        raw_timeout = os.environ.get("PHONE_PILOT_VISION_TIMEOUT", "").strip()
+        raw_timeout = _get("PHONE_PILOT_VISION_TIMEOUT")
         timeout = float(raw_timeout) if raw_timeout else 30.0
 
         return cls(
