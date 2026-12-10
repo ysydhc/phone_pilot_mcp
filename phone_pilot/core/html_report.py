@@ -513,6 +513,12 @@ def _load_run_data(run_dir: Path, *, persist: bool = True) -> dict[str, Any]:
     else:
         data["console_log_abs"] = ""
 
+    # ---- Diff Code Coverage (4th Evidence) ----
+    dc_obj = _read_json(run_dir / "diff_coverage.json")
+    data["diff_coverage"] = (
+        dc_obj if isinstance(dc_obj, dict) and dc_obj.get("summary") else None
+    )
+
     # ---- Generated timestamp ----
     data["generated_at"] = _dt.datetime.now().isoformat(timespec="seconds")
 

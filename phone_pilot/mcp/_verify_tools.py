@@ -646,3 +646,48 @@ async def phone_checkpoint_diff(
     from phone_pilot.core.checkpoint import diff_checkpoint
 
     return diff_checkpoint(driver, name)
+
+
+@mcp.tool()
+async def phone_collect_diff_coverage(
+    repo_path: str = ".",
+    platform: str = "android",
+    base_ref: str = "HEAD",
+    host: str = "127.0.0.1",
+    port: int = 18999,
+    class_dirs: Optional[list[str]] = None,
+    source_dirs: Optional[list[str]] = None,
+    binary_path: str = "",
+    jacococli_jar: str = "",
+    merge_lcov: str = "",
+    jacoco_xml: str = "",
+    lcov_file: str = "",
+    out_html: str = "",
+    out_json: str = "",
+    run_dir: str = "",
+) -> dict:
+    """采集真机增量代码覆盖率并计算双口径 Diff Coverage %（支持合并单测 LCOV 与输出未覆盖区间）。
+    Collect real-device diff code coverage from `/pp/v1/coverage/dump` or offline reports.
+    """
+    from phone_pilot.core.diff_coverage import collect_diff_coverage
+
+    try:
+        return collect_diff_coverage(
+            repo_path=repo_path,
+            platform=platform,
+            base_ref=base_ref,
+            host=host,
+            port=port,
+            class_dirs=class_dirs or None,
+            source_dirs=source_dirs or None,
+            binary_path=binary_path or None,
+            jacococli_jar=jacococli_jar or None,
+            jacoco_xml=jacoco_xml or None,
+            lcov_file=lcov_file or None,
+            merge_lcov=merge_lcov or None,
+            out_html=out_html or None,
+            out_json=out_json or None,
+            run_dir=run_dir or None,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}

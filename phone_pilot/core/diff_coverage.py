@@ -1,0 +1,954 @@
+"""Real-device & merged Diff Code Coverage engine (zero business coupling).
+
+Provides:
+- Neutral HTTP probe client (`/pp/v1/ping`, `/pp/v1/coverage/dump`, `/pp/v1/ext/<action>`)
+- Symbolizers for Android JaCoCo `.exec` -> XML and iOS LLVM `.profraw` -> LCOV
+- Parsers for LCOV and JaCoCo XML line/branch coverage
+- `git diff -U0` changed executable line extractor with enclosing branch context
+- Dual-metric Diff Coverage calculator (Real-device E2E Diff % & E2E + Unit Merged Diff %)
+- Standalone offline HTML renderer & RunSession report integration
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import html as _html
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Optional
+
+
+DEFAULT_PROBE_PORT = 18999
+DEFAULT_PROBE_HOST = "127.0.0.1"
+PROTOCOL_PREFIX = "/pp/v1"
+
+_CODE_EXTENSIONS = {
+    ".java",
+    ".kt",
+    ".kts",
+    ".m",
+    ".mm",
+    ".h",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".swift",
+    ".py",
+    ".go",
+    ".js",
+    ".ts",
+    ".tsx",
+    ".jsx",
+}
+
+_NON_EXEC_PREFIXES = (
+    "//",
+    "/*",
+    "*",
+    "*/",
+    "#import",
+    "#include",
+    "#pragma",
+    "#if",
+    "#ifdef",
+    "#ifndef",
+    "#else",
+    "#elif",
+    "#endif",
+    "#define",
+    "import ",
+    "package ",
+    "@Override",
+    "@Nullable",
+    "@NonNull",
+    "@SuppressWarnings",
+    "@Deprecated",
+    "@interface",
+    "@protocol",
+    "@implementation",
+    "@end",
+    "@property",
+    "@synthesize",
+    "@dynamic",
+    "@class",
+)
+
+_PURE_PUNCT_RE = re.compile(r"^[\s\{\}\(\)\[\];,:]+$")
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_CONTROL_FLOW_RE = re.compile(
+    r"^\s*(?:else\s+if|if|switch|case|catch|for|while|guard|when)\b"
+)
+_METHOD_DECL_RE = re.compile(
+    r"^\s*(?:[-+]\s*\([^)]+\)|(?:public|private|protected|internal|static|final|synchronized|override|fun|def|func)\b)"
+)
+
+
+@dataclasses.dataclass
+class FileCoverage:
+    """Line and branch hit counts for a single source file."""
+
+    path: str
+    lines: dict[int, int] = dataclasses.field(default_factory=dict)
+    branches: dict[int, tuple[int, int]] = dataclasses.field(default_factory=dict)
+
+    def merge_from(self, other: "FileCoverage") -> None:
+        for ln, hits in other.lines.items():
+            self.lines[ln] = self.lines.get(ln, 0) + hits
+        for ln, (covered, total) in other.branches.items():
+            prev_c, prev_t = self.branches.get(ln, (0, 0))
+            self.branches[ln] = (max(prev_c, covered), max(prev_t, total))
+
+
+class ProbeCoverageClient:
+    """HTTP client speaking the neutral `/pp/v1/...` companion probe protocol."""
+
+    def __init__(
+        self,
+        host: str = DEFAULT_PROBE_HOST,
+        port: int = DEFAULT_PROBE_PORT,
+        timeout: float = 15.0,
+    ) -> None:
+        self.host = host
+        self.port = int(port)
+        self.timeout = float(timeout)
+        # Bypass system HTTP proxies for local/loopback device probes
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}{PROTOCOL_PREFIX}"
+
+    def ping(self) -> dict[str, Any]:
+        url = f"{self.base_url}/ping"
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "url": url}
+
+    def dump_coverage(
+        self,
+        out_path: str | Path,
+        *,
+        reset: bool = False,
+    ) -> dict[str, Any]:
+        """Pull raw `.exec` or `.profraw` bytes from the device probe."""
+        suffix = "?reset=true" if reset else ""
+        url = f"{self.base_url}/coverage/dump{suffix}"
+        req = urllib.request.Request(url, data=b"{}", method="POST")
+        req.add_header("Content-Type", "application/json")
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                fmt = (resp.headers.get("X-PP-Coverage-Format") or "").strip().lower()
+                body = resp.read()
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            return {
+                "ok": False,
+                "enabled": False,
+                "status_code": exc.code,
+                "error": err_body or str(exc),
+                "url": url,
+            }
+        except Exception as exc:
+            return {"ok": False, "enabled": False, "error": str(exc), "url": url}
+
+        if "application/json" in ctype or (not fmt and body.lstrip().startswith(b"{")):
+            try:
+                data = json.loads(body.decode("utf-8", errors="replace"))
+            except Exception:
+                data = {"ok": False, "enabled": False, "error": "invalid_json_response"}
+            data.setdefault("ok", True)
+            data.setdefault("enabled", False)
+            return data
+
+        out = Path(out_path).expanduser().resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(body)
+        return {
+            "ok": True,
+            "enabled": True,
+            "format": fmt or ("llvm-profraw" if out.suffix == ".profraw" else "jacoco-exec"),
+            "path": str(out),
+            "bytes": len(body),
+        }
+
+    def call_extension(
+        self,
+        action: str,
+        payload: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        clean = action.strip().lstrip("/")
+        url = f"{self.base_url}/ext/{clean}"
+        data = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST")
+        req.add_header("Content-Type", "application/json")
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "url": url}
+
+
+def find_jacococli_jar(explicit: Optional[str] = None) -> Optional[str]:
+    """Locate `jacococli.jar` from explicit path, env, or common local caches."""
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    env_jar = os.environ.get("JACOCO_CLI_JAR", "").strip()
+    if env_jar:
+        candidates.append(env_jar)
+    for p in candidates:
+        if p and Path(p).is_file():
+            return str(Path(p).expanduser().resolve())
+    gradle_cache = Path.home() / ".gradle" / "caches"
+    if gradle_cache.is_dir():
+        for jar in gradle_cache.rglob("org.jacoco.cli-*-nodeps.jar"):
+            return str(jar)
+    return None
+
+
+def convert_jacoco_exec_to_xml(
+    exec_path: str | Path,
+    class_dirs: list[str | Path],
+    xml_out: str | Path,
+    *,
+    jacococli_jar: Optional[str] = None,
+    source_dirs: Optional[list[str | Path]] = None,
+) -> dict[str, Any]:
+    """Symbolize Android JaCoCo `.exec` into JaCoCo XML via `jacococli`."""
+    jar = find_jacococli_jar(jacococli_jar)
+    if not jar:
+        return {
+            "ok": False,
+            "error": "jacococli_jar_not_found",
+            "hint": "Set JACOCO_CLI_JAR or pass --jacococli-jar /path/to/jacococli.jar",
+        }
+    java_bin = shutil.which("java")
+    if not java_bin:
+        return {"ok": False, "error": "java_not_found"}
+
+    out = Path(xml_out).expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [java_bin, "-jar", jar, "report", str(Path(exec_path).expanduser().resolve())]
+    for cdir in class_dirs:
+        cmd.extend(["--classfiles", str(Path(cdir).expanduser().resolve())])
+    for sdir in (source_dirs or []):
+        cmd.extend(["--sourcefiles", str(Path(sdir).expanduser().resolve())])
+    cmd.extend(["--xml", str(out)])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    if proc.returncode != 0 or not out.is_file():
+        return {
+            "ok": False,
+            "error": "jacoco_report_failed",
+            "returncode": proc.returncode,
+            "stderr": (proc.stderr or proc.stdout).strip()[:1000],
+        }
+    return {"ok": True, "xml_path": str(out)}
+
+
+def convert_llvm_profraw_to_lcov(
+    profraw_path: str | Path,
+    binary_path: str | Path,
+    lcov_out: str | Path,
+) -> dict[str, Any]:
+    """Symbolize iOS LLVM `.profraw` into LCOV via `xcrun llvm-profdata` + `llvm-cov`."""
+    xcrun = shutil.which("xcrun")
+    if not xcrun:
+        return {"ok": False, "error": "xcrun_not_found"}
+
+    profraw = Path(profraw_path).expanduser().resolve()
+    binary = Path(binary_path).expanduser().resolve()
+    out = Path(lcov_out).expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="pp_llvm_cov_") as tmp:
+        profdata = Path(tmp) / "merged.profdata"
+        p1 = subprocess.run(
+            [xcrun, "llvm-profdata", "merge", "-sparse", str(profraw), "-o", str(profdata)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            stdin=subprocess.DEVNULL,
+        )
+        if p1.returncode != 0 or not profdata.is_file():
+            return {
+                "ok": False,
+                "error": "llvm_profdata_merge_failed",
+                "stderr": (p1.stderr or p1.stdout).strip()[:1000],
+            }
+        p2 = subprocess.run(
+            [
+                xcrun,
+                "llvm-cov",
+                "export",
+                "-format=lcov",
+                f"-instr-profile={profdata}",
+                str(binary),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            stdin=subprocess.DEVNULL,
+        )
+        if p2.returncode != 0:
+            return {
+                "ok": False,
+                "error": "llvm_cov_export_failed",
+                "stderr": (p2.stderr or p2.stdout).strip()[:1000],
+            }
+        out.write_text(p2.stdout, encoding="utf-8")
+    return {"ok": True, "lcov_path": str(out)}
+
+
+def _norm_path(p: str) -> str:
+    return p.replace("\\", "/").lstrip("./")
+
+
+def parse_lcov(source: str | Path) -> dict[str, FileCoverage]:
+    """Parse LCOV text or file path into `{norm_path: FileCoverage}`."""
+    if isinstance(source, Path) or (
+        isinstance(source, str) and "\n" not in source and Path(source).is_file()
+    ):
+        text = Path(source).read_text(encoding="utf-8", errors="replace")
+    else:
+        text = str(source)
+
+    result: dict[str, FileCoverage] = {}
+    current: Optional[FileCoverage] = None
+    branch_acc: dict[int, list[int]] = {}
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("SF:"):
+            sf = _norm_path(line[3:].strip())
+            current = result.get(sf)
+            if current is None:
+                current = FileCoverage(path=sf)
+                result[sf] = current
+            branch_acc = {}
+        elif line.startswith("DA:") and current is not None:
+            parts = line[3:].split(",")
+            if len(parts) >= 2:
+                try:
+                    ln = int(parts[0])
+                    hits = int(parts[1])
+                except ValueError:
+                    continue
+                current.lines[ln] = current.lines.get(ln, 0) + hits
+        elif line.startswith("BRDA:") and current is not None:
+            parts = line[5:].split(",")
+            if len(parts) >= 4:
+                try:
+                    ln = int(parts[0])
+                    taken = 0 if parts[3] == "-" else int(parts[3])
+                except ValueError:
+                    continue
+                branch_acc.setdefault(ln, []).append(taken)
+        elif line == "end_of_record" and current is not None:
+            for ln, takens in branch_acc.items():
+                covered = sum(1 for t in takens if t > 0)
+                total = len(takens)
+                prev_c, prev_t = current.branches.get(ln, (0, 0))
+                current.branches[ln] = (max(prev_c, covered), max(prev_t, total))
+            current = None
+            branch_acc = {}
+
+    return result
+
+
+def parse_jacoco_xml(source: str | Path) -> dict[str, FileCoverage]:
+    """Parse JaCoCo XML file or string into `{package/sourcefile: FileCoverage}`."""
+    if isinstance(source, Path) or (
+        isinstance(source, str) and "<report" not in source and Path(source).is_file()
+    ):
+        root = ET.parse(str(source)).getroot()
+    else:
+        root = ET.fromstring(str(source))
+
+    result: dict[str, FileCoverage] = {}
+    for pkg in root.findall(".//package"):
+        pkg_name = (pkg.attrib.get("name") or "").strip("/")
+        for sf in pkg.findall("sourcefile"):
+            sf_name = sf.attrib.get("name") or ""
+            if not sf_name:
+                continue
+            rel = _norm_path(f"{pkg_name}/{sf_name}" if pkg_name else sf_name)
+            fc = result.get(rel)
+            if fc is None:
+                fc = FileCoverage(path=rel)
+                result[rel] = fc
+            for ln_el in sf.findall("line"):
+                try:
+                    nr = int(ln_el.attrib["nr"])
+                    ci = int(ln_el.attrib.get("ci", "0"))
+                    mb = int(ln_el.attrib.get("mb", "0"))
+                    cb = int(ln_el.attrib.get("cb", "0"))
+                except (KeyError, ValueError):
+                    continue
+                fc.lines[nr] = fc.lines.get(nr, 0) + (1 if ci > 0 else 0)
+                if mb + cb > 0:
+                    prev_c, prev_t = fc.branches.get(nr, (0, 0))
+                    fc.branches[nr] = (max(prev_c, cb), max(prev_t, mb + cb))
+    return result
+
+
+def is_executable_source_line(line: str, ext: str = "") -> bool:
+    """Return True if a source line looks like executable code (not comment/blank/brace)."""
+    s = line.strip()
+    if not s:
+        return False
+    if _PURE_PUNCT_RE.match(s):
+        return False
+    if ext == ".py" and s.startswith("#"):
+        return False
+    for prefix in _NON_EXEC_PREFIXES:
+        if s.startswith(prefix):
+            return False
+    return True
+
+
+def find_enclosing_context(source_lines: list[str], target_line: int, max_lookback: int = 35) -> str:
+    """Find nearest enclosing control-flow (`if`/`switch`/`catch`) or method declaration."""
+    idx = min(max(target_line - 1, 0), len(source_lines) - 1)
+    if idx < 0 or not source_lines:
+        return ""
+    control_hit = ""
+    for i in range(idx, max(-1, idx - max_lookback), -1):
+        text = source_lines[i].strip()
+        if not text:
+            continue
+        if not control_hit and _CONTROL_FLOW_RE.match(text):
+            control_hit = f"L{i + 1}: {text[:120]}"
+            break
+        if _METHOD_DECL_RE.match(text):
+            return f"L{i + 1}: {text[:120]}"
+    return control_hit
+
+
+def extract_diff_changed_lines(
+    repo_path: str | Path = ".",
+    *,
+    base_ref: str = "HEAD",
+    diff_text: Optional[str] = None,
+) -> dict[str, set[int]]:
+    """Extract added/modified line numbers per repo-relative path from `git diff -U0`."""
+    if diff_text is None:
+        cwd = str(Path(repo_path).expanduser().resolve())
+        proc = subprocess.run(
+            ["git", "diff", "-U0", base_ref],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            raise RuntimeError(f"git diff failed (base={base_ref}, repo={cwd}): {err}")
+        diff_text = proc.stdout
+
+    changed: dict[str, set[int]] = {}
+    cur_file: Optional[str] = None
+    for line in diff_text.splitlines():
+        if line.startswith("+++ b/"):
+            cur_file = _norm_path(line[6:].strip())
+            changed.setdefault(cur_file, set())
+        elif line.startswith("+++ /dev/null"):
+            cur_file = None
+        elif line.startswith("@@ ") and cur_file is not None:
+            m = _HUNK_HEADER_RE.match(line)
+            if not m:
+                continue
+            start = int(m.group(1))
+            count = int(m.group(2)) if m.group(2) is not None else 1
+            if count == 0:
+                continue
+            for ln in range(start, start + count):
+                changed[cur_file].add(ln)
+    return {k: v for k, v in changed.items() if v}
+
+
+def _match_file_coverage(
+    rel_path: str,
+    cov_map: dict[str, FileCoverage],
+) -> Optional[FileCoverage]:
+    """Match a repo-relative source path against LCOV/JaCoCo coverage entries."""
+    norm = _norm_path(rel_path)
+    if norm in cov_map:
+        return cov_map[norm]
+    # Suffix matching for Java package paths (e.g. cc/foo/Bar.java) or absolute LCOV paths
+    best: Optional[FileCoverage] = None
+    best_len = 0
+    for key, fc in cov_map.items():
+        if norm.endswith("/" + key) or key.endswith("/" + norm) or norm == key:
+            if len(key) > best_len:
+                best = fc
+                best_len = len(key)
+    return best
+
+
+def _pct(covered: int, total: int) -> float:
+    if total <= 0:
+        return 100.0
+    return round((covered / total) * 100.0, 1)
+
+
+def compute_diff_coverage(
+    repo_path: str | Path,
+    *,
+    e2e_coverage: Optional[dict[str, FileCoverage]] = None,
+    unit_coverage: Optional[dict[str, FileCoverage]] = None,
+    base_ref: str = "HEAD",
+    diff_text: Optional[str] = None,
+    changed_lines: Optional[dict[str, set[int]]] = None,
+    file_contents: Optional[dict[str, list[str]]] = None,
+) -> dict[str, Any]:
+    """Compute dual-metric Diff Coverage (Real-device E2E & Merged with Unit) + AI hunks."""
+    repo_root = Path(repo_path).expanduser().resolve()
+    e2e_map = e2e_coverage or {}
+    unit_map = unit_coverage or {}
+    diff_map = (
+        changed_lines
+        if changed_lines is not None
+        else extract_diff_changed_lines(repo_root, base_ref=base_ref, diff_text=diff_text)
+    )
+
+    total_exec = 0
+    e2e_hit_total = 0
+    merged_hit_total = 0
+    e2e_br_cov = 0
+    e2e_br_tot = 0
+    merged_br_cov = 0
+    merged_br_tot = 0
+
+    files_report: list[dict[str, Any]] = []
+    uncovered_hunks: list[dict[str, Any]] = []
+
+    for rel_path in sorted(diff_map.keys()):
+        ext = Path(rel_path).suffix.lower()
+        if ext and ext not in _CODE_EXTENSIONS:
+            continue
+        lines_changed = sorted(diff_map[rel_path])
+        if not lines_changed:
+            continue
+
+        if file_contents and rel_path in file_contents:
+            src_lines = file_contents[rel_path]
+        else:
+            fp = repo_root / rel_path
+            if fp.is_file():
+                src_lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+            else:
+                src_lines = []
+
+        e2e_fc = _match_file_coverage(rel_path, e2e_map)
+        unit_fc = _match_file_coverage(rel_path, unit_map)
+
+        file_exec = 0
+        file_e2e_hit = 0
+        file_merged_hit = 0
+        line_items: list[dict[str, Any]] = []
+        uncovered_lines_in_file: list[int] = []
+
+        for ln in lines_changed:
+            code_text = src_lines[ln - 1] if 1 <= ln <= len(src_lines) else ""
+            e2e_known = e2e_fc is not None and ln in e2e_fc.lines
+            unit_known = unit_fc is not None and ln in unit_fc.lines
+            e2e_hits = e2e_fc.lines.get(ln, 0) if e2e_fc else 0
+            unit_hits = unit_fc.lines.get(ln, 0) if unit_fc else 0
+
+            executable = e2e_known or unit_known or is_executable_source_line(code_text, ext)
+            if not executable:
+                line_items.append(
+                    {
+                        "line": ln,
+                        "status": "non_executable",
+                        "e2e_hits": 0,
+                        "unit_hits": 0,
+                        "code": code_text,
+                    }
+                )
+                continue
+
+            file_exec += 1
+            total_exec += 1
+            if e2e_hits > 0:
+                status = "e2e"
+                file_e2e_hit += 1
+                file_merged_hit += 1
+                e2e_hit_total += 1
+                merged_hit_total += 1
+            elif unit_hits > 0:
+                status = "unit_only"
+                file_merged_hit += 1
+                merged_hit_total += 1
+            else:
+                status = "uncovered"
+                uncovered_lines_in_file.append(ln)
+
+            if e2e_fc and ln in e2e_fc.branches:
+                c, t = e2e_fc.branches[ln]
+                e2e_br_cov += c
+                e2e_br_tot += t
+            if (e2e_fc and ln in e2e_fc.branches) or (unit_fc and ln in unit_fc.branches):
+                ec, et = e2e_fc.branches.get(ln, (0, 0)) if e2e_fc else (0, 0)
+                uc, ut = unit_fc.branches.get(ln, (0, 0)) if unit_fc else (0, 0)
+                merged_br_cov += max(ec, uc)
+                merged_br_tot += max(et, ut)
+
+            line_items.append(
+                {
+                    "line": ln,
+                    "status": status,
+                    "e2e_hits": e2e_hits,
+                    "unit_hits": unit_hits,
+                    "code": code_text,
+                }
+            )
+
+        if file_exec == 0:
+            continue
+
+        # Group contiguous uncovered lines into actionable hunks for AI agents
+        if uncovered_lines_in_file:
+            group: list[int] = [uncovered_lines_in_file[0]]
+            for ln in uncovered_lines_in_file[1:]:
+                if ln <= group[-1] + 2:
+                    group.append(ln)
+                else:
+                    uncovered_hunks.append(
+                        {
+                            "file": rel_path,
+                            "start_line": group[0],
+                            "end_line": group[-1],
+                            "lines": list(group),
+                            "enclosing_if": find_enclosing_context(src_lines, group[0]),
+                            "snippet": "\n".join(
+                                f"L{x}: {src_lines[x - 1]}"
+                                for x in group
+                                if 1 <= x <= len(src_lines)
+                            ),
+                        }
+                    )
+                    group = [ln]
+            uncovered_hunks.append(
+                {
+                    "file": rel_path,
+                    "start_line": group[0],
+                    "end_line": group[-1],
+                    "lines": list(group),
+                    "enclosing_if": find_enclosing_context(src_lines, group[0]),
+                    "snippet": "\n".join(
+                        f"L{x}: {src_lines[x - 1]}"
+                        for x in group
+                        if 1 <= x <= len(src_lines)
+                    ),
+                }
+            )
+
+        files_report.append(
+            {
+                "file": rel_path,
+                "executable_lines": file_exec,
+                "e2e_covered_lines": file_e2e_hit,
+                "merged_covered_lines": file_merged_hit,
+                "e2e_pct": _pct(file_e2e_hit, file_exec),
+                "merged_pct": _pct(file_merged_hit, file_exec),
+                "uncovered_lines": uncovered_lines_in_file,
+                "lines": line_items,
+            }
+        )
+
+    return {
+        "schema": "pp_diff_coverage.v1",
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "repo_path": str(repo_root),
+        "base_ref": base_ref,
+        "summary": {
+            "changed_files": len(files_report),
+            "executable_lines": total_exec,
+            "e2e_covered_lines": e2e_hit_total,
+            "merged_covered_lines": merged_hit_total,
+            "e2e_diff_pct": _pct(e2e_hit_total, total_exec),
+            "merged_diff_pct": _pct(merged_hit_total, total_exec),
+            "e2e_branches_covered": e2e_br_cov,
+            "e2e_branches_total": e2e_br_tot,
+            "merged_branches_covered": merged_br_cov,
+            "merged_branches_total": merged_br_tot,
+            "uncovered_line_count": total_exec - merged_hit_total,
+            "uncovered_hunk_count": len(uncovered_hunks),
+        },
+        "files": files_report,
+        "uncovered_hunks": uncovered_hunks,
+    }
+
+
+def render_diff_coverage_html(
+    report: dict[str, Any],
+    *,
+    title: str = "PhonePilot Diff Code Coverage Report",
+) -> str:
+    """Render a self-contained offline HTML report with 3-color line highlighting."""
+    s = report.get("summary") or {}
+    e2e_pct = s.get("e2e_diff_pct", 0.0)
+    merged_pct = s.get("merged_diff_pct", 0.0)
+    exec_lines = s.get("executable_lines", 0)
+    e2e_cov = s.get("e2e_covered_lines", 0)
+    merged_cov = s.get("merged_covered_lines", 0)
+    uncovered_cnt = s.get("uncovered_line_count", 0)
+
+    file_sections: list[str] = []
+    for fobj in report.get("files") or []:
+        rows: list[str] = []
+        for item in fobj.get("lines") or []:
+            st = item.get("status", "non_executable")
+            ln = item.get("line", 0)
+            code = _html.escape(item.get("code", ""))
+            eh = item.get("e2e_hits", 0)
+            uh = item.get("unit_hits", 0)
+            if st == "e2e":
+                badge = f'<span class="tag tag-e2e">🟢 真机 {eh}x</span>'
+            elif st == "unit_only":
+                badge = f'<span class="tag tag-unit">🔵 单测 {uh}x | 真机 0x</span>'
+            elif st == "uncovered":
+                badge = '<span class="tag tag-miss">🔴 未覆盖 0x</span>'
+            else:
+                badge = '<span class="tag tag-skip">⚪ 非执行行</span>'
+            rows.append(
+                f'<tr class="row-{st}">'
+                f'<td class="ln">L{ln}</td>'
+                f'<td class="st">{badge}</td>'
+                f'<td class="cd"><pre>{code}</pre></td>'
+                f"</tr>"
+            )
+        file_sections.append(
+            f"""
+            <section class="file-card">
+              <div class="file-hd">
+                <span class="file-name">{_html.escape(fobj.get("file", ""))}</span>
+                <span class="file-stat">真机 {fobj.get("e2e_pct", 0)}% ({fobj.get("e2e_covered_lines", 0)}/{fobj.get("executable_lines", 0)}) · 合并 {fobj.get("merged_pct", 0)}%</span>
+              </div>
+              <table class="code-tbl"><tbody>{"".join(rows)}</tbody></table>
+            </section>
+            """
+        )
+
+    hunks_html = ""
+    hunks = report.get("uncovered_hunks") or []
+    if hunks:
+        h_items = []
+        for h in hunks:
+            enc = _html.escape(h.get("enclosing_if") or "（顶层/无外层分支）")
+            h_items.append(
+                f'<li><code>{_html.escape(h["file"])}:L{h["start_line"]}-L{h["end_line"]}</code> '
+                f'<span class="enc">外层上下文: {enc}</span></li>'
+            )
+        hunks_html = (
+            '<section class="hunks-card">'
+            "<h3>🔴 未覆盖核心修改区间（供补充用例）</h3>"
+            f'<ul>{"".join(h_items)}</ul>'
+            "</section>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{_html.escape(title)}</title>
+<style>
+  :root {{ --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#e2e8f0; --muted:#94a3b8; }}
+  body {{ margin:0; padding:24px; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
+  .wrap {{ max-width:1180px; margin:0 auto; }}
+  .hero {{ display:flex; flex-wrap:wrap; gap:16px; margin-bottom:20px; }}
+  .kpi {{ flex:1 1 200px; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }}
+  .kpi .lbl {{ font-size:12px; color:var(--muted); }}
+  .kpi .val {{ font-size:28px; font-weight:700; margin-top:4px; }}
+  .kpi .sub {{ font-size:12px; color:var(--muted); margin-top:4px; }}
+  .val-e2e {{ color:#34d399; }} .val-merged {{ color:#60a5fa; }} .val-miss {{ color:#f87171; }}
+  .hunks-card {{ background:#2a171c; border:1px solid #7f1d1d; border-radius:12px; padding:14px 18px; margin-bottom:18px; }}
+  .hunks-card h3 {{ margin:0 0 8px; font-size:14px; color:#fca5a5; }}
+  .hunks-card ul {{ margin:0; padding-left:18px; font-size:13px; }}
+  .hunks-card .enc {{ color:#cbd5e1; margin-left:8px; }}
+  .file-card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; margin-bottom:16px; overflow:hidden; }}
+  .file-hd {{ display:flex; justify-content:space-between; padding:10px 14px; background:#0b1220; border-bottom:1px solid var(--border); font-size:13px; }}
+  .file-name {{ font-weight:600; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }}
+  .file-stat {{ color:var(--muted); }}
+  .code-tbl {{ width:100%; border-collapse:collapse; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }}
+  .code-tbl td {{ padding:3px 10px; border-bottom:1px solid #1e293b; vertical-align:top; }}
+  .code-tbl td.ln {{ width:54px; color:var(--muted); text-align:right; user-select:none; }}
+  .code-tbl td.st {{ width:150px; white-space:nowrap; }}
+  .code-tbl pre {{ margin:0; white-space:pre-wrap; word-break:break-word; }}
+  .row-e2e {{ background:rgba(16,185,129,0.12); }}
+  .row-unit_only {{ background:rgba(59,130,246,0.12); }}
+  .row-uncovered {{ background:rgba(239,68,68,0.18); }}
+  .row-non_executable {{ opacity:0.6; }}
+  .tag {{ display:inline-block; padding:1px 6px; border-radius:999px; font-size:11px; }}
+  .tag-e2e {{ background:rgba(16,185,129,0.2); color:#6ee7b7; }}
+  .tag-unit {{ background:rgba(59,130,246,0.2); color:#93c5fd; }}
+  .tag-miss {{ background:rgba(239,68,68,0.25); color:#fca5a5; }}
+  .tag-skip {{ color:var(--muted); }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1 style="font-size:20px;margin:0 0 14px;">{_html.escape(title)}</h1>
+  <div class="hero">
+    <div class="kpi"><div class="lbl">真机 E2E Diff 覆盖率</div><div class="val val-e2e">{e2e_pct}%</div><div class="sub">{e2e_cov} / {exec_lines} 改动可执行行</div></div>
+    <div class="kpi"><div class="lbl">单测 + 真机合并 Diff 覆盖率</div><div class="val val-merged">{merged_pct}%</div><div class="sub">{merged_cov} / {exec_lines} 改动可执行行</div></div>
+    <div class="kpi"><div class="lbl">未覆盖改动行数</div><div class="val val-miss">{uncovered_cnt}</div><div class="sub">{len(hunks)} 个未覆盖区间</div></div>
+  </div>
+  {hunks_html}
+  {"".join(file_sections) or '<p style="color:#94a3b8;">当前 git diff 无改动可执行代码行。</p>'}
+</div>
+</body>
+</html>
+"""
+
+
+def collect_diff_coverage(
+    *,
+    repo_path: str | Path = ".",
+    platform: str = "android",
+    base_ref: str = "HEAD",
+    host: str = DEFAULT_PROBE_HOST,
+    port: int = DEFAULT_PROBE_PORT,
+    reset_probe: bool = False,
+    exec_file: Optional[str | Path] = None,
+    profraw_file: Optional[str | Path] = None,
+    jacoco_xml: Optional[str | Path] = None,
+    lcov_file: Optional[str | Path] = None,
+    merge_lcov: Optional[str | Path] = None,
+    merge_jacoco_xml: Optional[str | Path] = None,
+    class_dirs: Optional[list[str | Path]] = None,
+    source_dirs: Optional[list[str | Path]] = None,
+    binary_path: Optional[str | Path] = None,
+    jacococli_jar: Optional[str] = None,
+    out_html: Optional[str | Path] = None,
+    out_json: Optional[str | Path] = None,
+    run_dir: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """End-to-end orchestrator: pull from probe (if needed) -> symbolize -> diff -> render."""
+    e2e_cov: dict[str, FileCoverage] = {}
+    unit_cov: dict[str, FileCoverage] = {}
+    probe_meta: dict[str, Any] = {"source": "offline"}
+
+    with tempfile.TemporaryDirectory(prefix="pp_cov_") as tmp:
+        tmp_dir = Path(tmp)
+        if not any([jacoco_xml, lcov_file, exec_file, profraw_file]):
+            client = ProbeCoverageClient(host=host, port=port)
+            ext_name = "coverage.profraw" if platform.lower() == "ios" else "coverage.exec"
+            dump_res = client.dump_coverage(tmp_dir / ext_name, reset=reset_probe)
+            probe_meta = dump_res
+            if not dump_res.get("ok"):
+                return {"ok": False, "stage": "probe_dump", "probe": dump_res}
+            if not dump_res.get("enabled", False):
+                return {
+                    "ok": True,
+                    "enabled": False,
+                    "stage": "probe_dump",
+                    "probe": dump_res,
+                }
+            if dump_res.get("format") == "llvm-profraw" or platform.lower() == "ios":
+                profraw_file = dump_res["path"]
+            else:
+                exec_file = dump_res["path"]
+
+        if exec_file and not jacoco_xml:
+            if not class_dirs:
+                return {
+                    "ok": False,
+                    "stage": "symbolize_jacoco",
+                    "error": "class_dirs_required_for_jacoco_exec",
+                }
+            conv = convert_jacoco_exec_to_xml(
+                exec_file,
+                class_dirs=class_dirs,
+                xml_out=tmp_dir / "jacoco.xml",
+                jacococli_jar=jacococli_jar,
+                source_dirs=source_dirs,
+            )
+            if not conv.get("ok"):
+                return {"ok": False, "stage": "symbolize_jacoco", **conv}
+            jacoco_xml = conv["xml_path"]
+
+        if profraw_file and not lcov_file:
+            if not binary_path:
+                return {
+                    "ok": False,
+                    "stage": "symbolize_llvm",
+                    "error": "binary_path_required_for_llvm_profraw",
+                }
+            conv = convert_llvm_profraw_to_lcov(
+                profraw_file,
+                binary_path=binary_path,
+                lcov_out=tmp_dir / "e2e.lcov",
+            )
+            if not conv.get("ok"):
+                return {"ok": False, "stage": "symbolize_llvm", **conv}
+            lcov_file = conv["lcov_path"]
+
+        if jacoco_xml:
+            for k, v in parse_jacoco_xml(Path(jacoco_xml)).items():
+                e2e_cov.setdefault(k, FileCoverage(path=k)).merge_from(v)
+        if lcov_file:
+            for k, v in parse_lcov(Path(lcov_file)).items():
+                e2e_cov.setdefault(k, FileCoverage(path=k)).merge_from(v)
+        if merge_lcov:
+            for k, v in parse_lcov(Path(merge_lcov)).items():
+                unit_cov.setdefault(k, FileCoverage(path=k)).merge_from(v)
+        if merge_jacoco_xml:
+            for k, v in parse_jacoco_xml(Path(merge_jacoco_xml)).items():
+                unit_cov.setdefault(k, FileCoverage(path=k)).merge_from(v)
+
+    try:
+        report = compute_diff_coverage(
+            repo_path=repo_path,
+            e2e_coverage=e2e_cov,
+            unit_coverage=unit_cov,
+            base_ref=base_ref,
+        )
+    except Exception as exc:
+        return {"ok": False, "stage": "git_diff", "error": str(exc)}
+    report["ok"] = True
+    report["enabled"] = True
+    report["platform"] = platform.lower()
+    report["probe"] = probe_meta
+
+    if out_json:
+        jp = Path(out_json).expanduser().resolve()
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        report["json_path"] = str(jp)
+
+    if out_html:
+        hp = Path(out_html).expanduser().resolve()
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        hp.write_text(render_diff_coverage_html(report), encoding="utf-8")
+        report["html_path"] = str(hp)
+
+    if run_dir:
+        rd = Path(run_dir).expanduser().resolve()
+        rd.mkdir(parents=True, exist_ok=True)
+        (rd / "diff_coverage.json").write_text(
+            json.dumps(report, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        report["run_diff_coverage_json"] = str(rd / "diff_coverage.json")
+
+    return report
