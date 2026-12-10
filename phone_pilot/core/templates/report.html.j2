@@ -384,10 +384,72 @@ a { color: var(--blue); text-decoration: none; }
     <div style="font-size:.85rem;color:var(--text2);margin-top:4px">成功率 {{ healing_success_rate }}%</div>
   </div>
   {% endif %}
+
+  {% if diff_coverage and diff_coverage.summary %}
+  <!-- Diff Code Coverage KPI -->
+  <div class="card">
+    <h3>真机增量代码覆盖率</h3>
+    <div class="big {{ 'green' if diff_coverage.summary.merged_diff_pct >= 80 else ('red' if diff_coverage.summary.merged_diff_pct < 50 else 'amber') }}">{{ diff_coverage.summary.e2e_diff_pct }}%</div>
+    <div style="font-size:.82rem;color:var(--text2);margin-top:4px">
+      真机 {{ diff_coverage.summary.e2e_covered_lines }}/{{ diff_coverage.summary.executable_lines }} 行 · 合并单测 <b>{{ diff_coverage.summary.merged_diff_pct }}%</b>
+    </div>
+    <div class="progress-bar">
+      <div class="fill {{ 'green' if diff_coverage.summary.merged_diff_pct >= 80 else 'red' }}" style="width:{{ diff_coverage.summary.merged_diff_pct }}%"></div>
+    </div>
+  </div>
+  {% endif %}
 </div>
 {% if business %}
   </div>
 </details>
+{% endif %}
+
+{% if diff_coverage and diff_coverage.summary %}
+<!-- 4th Evidence: Diff Code Coverage -->
+<div class="section" id="diff-coverage" style="margin-bottom:20px;border-left:4px solid #10b981;">
+  <div class="section-header" onclick="toggleSection(this)">
+    <span>🧬 增量代码覆盖率（第四证：真机 {{ diff_coverage.summary.e2e_diff_pct }}% · 单测合并 {{ diff_coverage.summary.merged_diff_pct }}% · 未覆盖 {{ diff_coverage.summary.uncovered_line_count }} 行）</span>
+    <span class="chevron">&#9660;</span>
+  </div>
+  <div class="section-body" style="padding:14px 18px;display:grid;gap:12px;">
+    {% if diff_coverage.uncovered_hunks %}
+    <div style="background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4);border-radius:8px;padding:10px 14px;font-size:.86rem;">
+      <div style="font-weight:600;color:#fca5a5;margin-bottom:6px;">🔴 未覆盖改动区间（共 {{ diff_coverage.uncovered_hunks|length }} 处）</div>
+      <ul style="margin:0;padding-left:18px;">
+        {% for h in diff_coverage.uncovered_hunks %}
+        <li style="margin:3px 0;"><code>{{ h.file }}:L{{ h.start_line }}-L{{ h.end_line }}</code>{% if h.enclosing_if %} <span style="color:var(--text2);">— {{ h.enclosing_if }}</span>{% endif %}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+    {% for fobj in diff_coverage.files %}
+    <details style="border:1px solid var(--border);border-radius:8px;overflow:hidden;" {% if fobj.uncovered_lines %}open{% endif %}>
+      <summary style="padding:8px 12px;cursor:pointer;background:rgba(15,23,42,0.5);font-size:.86rem;display:flex;justify-content:space-between;">
+        <code>{{ fobj.file }}</code>
+        <span style="color:var(--text2);">真机 {{ fobj.e2e_pct }}% ({{ fobj.e2e_covered_lines }}/{{ fobj.executable_lines }}) · 合并 {{ fobj.merged_pct }}%</span>
+      </summary>
+      <div style="overflow-x:auto;">
+        <table style="width:100%;border-collapse:collapse;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;">
+          <tbody>
+            {% for ln in fobj.lines %}
+            <tr style="{% if ln.status == 'e2e' %}background:rgba(16,185,129,0.13);{% elif ln.status == 'unit_only' %}background:rgba(59,130,246,0.13);{% elif ln.status == 'uncovered' %}background:rgba(239,68,68,0.18);{% else %}opacity:0.6;{% endif %}">
+              <td style="width:52px;padding:2px 8px;text-align:right;color:var(--text2);user-select:none;">L{{ ln.line }}</td>
+              <td style="width:136px;padding:2px 8px;white-space:nowrap;">
+                {% if ln.status == 'e2e' %}<span style="color:#6ee7b7;">🟢 真机 {{ ln.e2e_hits }}x</span>
+                {% elif ln.status == 'unit_only' %}<span style="color:#93c5fd;">🔵 单测 {{ ln.unit_hits }}x</span>
+                {% elif ln.status == 'uncovered' %}<span style="color:#fca5a5;">🔴 未覆盖 0x</span>
+                {% else %}<span style="color:var(--text2);">⚪ 非执行</span>{% endif %}
+              </td>
+              <td style="padding:2px 8px;"><pre style="margin:0;white-space:pre-wrap;">{{ ln.code }}</pre></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+    {% endfor %}
+  </div>
+</div>
 {% endif %}
 
 {% if recordings %}

@@ -130,14 +130,111 @@ def _run_gc_cli(scope: str, argv: list[str]) -> int:
     return 0
 
 
+def _run_cov_cli(argv: list[str]) -> int:
+    """CLI handler for `phone-pilot cov <collect|ping>`."""
+    p = argparse.ArgumentParser(
+        prog="phone-pilot cov",
+        description="Collect and report real-device & merged Diff Code Coverage.",
+    )
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    p_ping = sub.add_parser("ping", help="Ping the companion probe `/pp/v1/ping` endpoint.")
+    p_ping.add_argument("--host", default="127.0.0.1", help="Probe host (default: 127.0.0.1).")
+    p_ping.add_argument("--port", type=int, default=18999, help="Probe port (default: 18999).")
+
+    p_col = sub.add_parser("collect", help="Collect coverage, intersect with git diff, and render reports.")
+    p_col.add_argument("--platform", default="android", choices=["android", "ios"], help="Target platform.")
+    p_col.add_argument("--repo", default=".", help="Git repository path (default: current directory).")
+    p_col.add_argument("--base", default="HEAD", help="Git base ref for `git diff -U0` (default: HEAD).")
+    p_col.add_argument("--host", default="127.0.0.1", help="Probe host (default: 127.0.0.1).")
+    p_col.add_argument("--port", type=int, default=18999, help="Probe port (default: 18999).")
+    p_col.add_argument("--reset-probe", action="store_true", help="Reset device counters after dump.")
+    p_col.add_argument("--exec-file", default="", help="Offline JaCoCo .exec file path.")
+    p_col.add_argument("--profraw-file", default="", help="Offline LLVM .profraw file path.")
+    p_col.add_argument("--jacoco-xml", default="", help="Offline JaCoCo XML file path.")
+    p_col.add_argument("--lcov-file", default="", help="Offline LCOV file path (real-device E2E).")
+    p_col.add_argument("--merge-lcov", default="", help="Unit test LCOV file to merge for dual metrics.")
+    p_col.add_argument("--merge-jacoco-xml", default="", help="Unit test JaCoCo XML to merge.")
+    p_col.add_argument("--class-dir", action="append", default=[], help="Compiled .class dir(s) for JaCoCo.")
+    p_col.add_argument("--source-dir", action="append", default=[], help="Source dir(s) for JaCoCo.")
+    p_col.add_argument("--binary", default="", help="Mach-O executable path for iOS llvm-cov.")
+    p_col.add_argument("--jacococli-jar", default="", help="Explicit path to jacococli.jar.")
+    p_col.add_argument("--out", default="", help="Output standalone HTML report path.")
+    p_col.add_argument("--json-out", default="", help="Output structured JSON report path.")
+    p_col.add_argument("--run-dir", default="", help="RunSession dir to save diff_coverage.json for 4-in-1 report.")
+    p_col.add_argument("--min-diff-cov", type=float, default=0.0, help="Fail with exit 2 if merged diff % < threshold.")
+    p_col.add_argument("--json", action="store_true", help="Print full JSON report to stdout.")
+
+    ns = p.parse_args(argv)
+    from phone_pilot.core.diff_coverage import ProbeCoverageClient, collect_diff_coverage
+
+    if ns.subcmd == "ping":
+        res = ProbeCoverageClient(host=ns.host, port=ns.port).ping()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    report = collect_diff_coverage(
+        repo_path=ns.repo,
+        platform=ns.platform,
+        base_ref=ns.base,
+        host=ns.host,
+        port=ns.port,
+        reset_probe=bool(ns.reset_probe),
+        exec_file=ns.exec_file or None,
+        profraw_file=ns.profraw_file or None,
+        jacoco_xml=ns.jacoco_xml or None,
+        lcov_file=ns.lcov_file or None,
+        merge_lcov=ns.merge_lcov or None,
+        merge_jacoco_xml=ns.merge_jacoco_xml or None,
+        class_dirs=ns.class_dir or None,
+        source_dirs=ns.source_dir or None,
+        binary_path=ns.binary or None,
+        jacococli_jar=ns.jacococli_jar or None,
+        out_html=ns.out or None,
+        out_json=ns.json_out or None,
+        run_dir=ns.run_dir or None,
+    )
+
+    if ns.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    elif not report.get("ok"):
+        print(f"[ERROR] coverage collect failed ({report.get('stage')}): {report.get('error') or report.get('probe')}", file=sys.stderr)
+        return 1
+    elif not report.get("enabled", True):
+        print(f"[SKIP] device coverage probe disabled: {report.get('probe', {}).get('reason', 'unknown')}")
+        return 0
+    else:
+        s = report["summary"]
+        print(
+            f"[DIFF-COV] platform={report['platform']} | "
+            f"E2E={s['e2e_diff_pct']}% ({s['e2e_covered_lines']}/{s['executable_lines']}) | "
+            f"Merged={s['merged_diff_pct']}% ({s['merged_covered_lines']}/{s['executable_lines']}) | "
+            f"Uncovered={s['uncovered_line_count']} lines ({s['uncovered_hunk_count']} hunks)"
+        )
+        if report.get("html_path"):
+            print(f"  HTML: {report['html_path']}")
+        if report.get("json_path"):
+            print(f"  JSON: {report['json_path']}")
+
+    if not report.get("ok"):
+        return 1
+    if report.get("enabled", True) and ns.min_diff_cov > 0:
+        merged_pct = float((report.get("summary") or {}).get("merged_diff_pct", 0.0))
+        if merged_pct < ns.min_diff_cov:
+            return 2
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """
-    Start the MCP stdio server, run storage/cache GC, or generate telemetry dashboard.
+    Start the MCP stdio server, run storage/cache GC, coverage collector, or generate telemetry dashboard.
     """
     raw_args = list(argv) if argv is not None else sys.argv[1:]
 
     if raw_args:
         cmd0 = raw_args[0]
+        if cmd0 == "cov":
+            return _run_cov_cli(raw_args[1:])
         if cmd0 == "gc":
             return _run_gc_cli("cache", raw_args[1:])
         if cmd0 in ("runs", "cache"):
