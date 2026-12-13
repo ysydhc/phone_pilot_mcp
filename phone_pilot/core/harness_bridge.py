@@ -15,12 +15,15 @@ from __future__ import annotations
 import json
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _pick_free_local_port() -> int:
@@ -41,6 +44,7 @@ class AppHarnessClient:
     timeout_s: float = 6.0
     _forwarded: bool = field(default=False, init=False, repr=False)
     _iproxy_proc: Optional[subprocess.Popen[bytes]] = field(default=None, init=False, repr=False)
+    _tunnel_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
     def base_url(self) -> str:
@@ -246,11 +250,12 @@ class AppHarnessClient:
         timeout_s: Optional[float] = None,
     ) -> dict[str, Any]:
         """Execute an HTTP JSON request against the in-app loopback harness."""
-        iproxy_dead = self._iproxy_proc is not None and self._iproxy_proc.poll() is not None
-        if not self._forwarded or iproxy_dead:
-            tun = self.ensure_tunnel()
-            if not tun.get("ok"):
-                return tun
+        with self._tunnel_lock:
+            iproxy_dead = self._iproxy_proc is not None and self._iproxy_proc.poll() is not None
+            if not self._forwarded or iproxy_dead:
+                tun = self.ensure_tunnel()
+                if not tun.get("ok"):
+                    return tun
 
         path = endpoint if endpoint.startswith("/") else f"/{endpoint}"
         url = f"{self.base_url}{path}"
@@ -268,7 +273,7 @@ class AppHarnessClient:
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
         eff_timeout = timeout_s if timeout_s is not None else self.timeout_s
         try:
-            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+            with _LOOPBACK_OPENER.open(req, timeout=eff_timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 if not raw.strip():
                     return {"ok": True, "status": resp.status}

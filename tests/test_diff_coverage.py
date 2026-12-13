@@ -12,7 +12,6 @@ from pathlib import Path
 from phone_pilot.cli import main as cli_main
 from phone_pilot.core.diff_coverage import (
     ProbeCoverageClient,
-    collect_diff_coverage,
     compute_diff_coverage,
     extract_diff_changed_lines,
     parse_jacoco_xml,

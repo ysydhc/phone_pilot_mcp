@@ -331,10 +331,11 @@ def _find_gradle_jacoco_classpath(javac_bin: str) -> Optional[str]:
     asm_jar = _pick_latest("asm-9.*.jar") or _pick_latest("asm-*.jar")
     asm_commons = _pick_latest("asm-commons-9.*.jar") or _pick_latest("asm-commons-*.jar")
     asm_tree = _pick_latest("asm-tree-9.*.jar") or _pick_latest("asm-tree-*.jar")
+    asm_analysis = _pick_latest("asm-analysis-9.*.jar") or _pick_latest("asm-analysis-*.jar")
     if not (core_jar and rep_jar and asm_jar and asm_tree):
         return None
 
-    jars = [str(p) for p in (core_jar, rep_jar, asm_jar, asm_commons, asm_tree) if p is not None]
+    jars = [str(p) for p in (core_jar, rep_jar, asm_jar, asm_commons, asm_tree, asm_analysis) if p is not None]
     cache_dir = Path(tempfile.gettempdir()) / "pp_jacoco_exporter_v2"
     cache_dir.mkdir(parents=True, exist_ok=True)
     cls_file = cache_dir / "PPJacocoXmlExporter.class"
@@ -644,7 +645,7 @@ def extract_diff_changed_lines(
                 if Path(rel).suffix.lower() not in _CODE_EXTENSIONS:
                     continue
                 fp = cwd_path / rel
-                if fp.is_file():
+                if fp.is_file() and not fp.is_symlink():
                     try:
                         n_lines = len(fp.read_text(encoding="utf-8", errors="replace").splitlines())
                         if n_lines > 0:
