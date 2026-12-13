@@ -61,6 +61,7 @@ def _make_ctrl_handler(
                                 "body": r.body,
                                 "headers": r.headers,
                                 "delay_ms": r.delay_ms,
+                                "truncate_bytes": r.truncate_bytes,
                                 "rule_id": r.rule_id,
                             }
                             for r in rules
@@ -120,6 +121,7 @@ def _make_ctrl_handler(
                     body=data.get("body"),
                     headers=data.get("headers") or {},
                     delay_ms=int(data.get("delay_ms", 0)),
+                    truncate_bytes=int(data.get("truncate_bytes", 0)),
                     responses=data.get("responses") if isinstance(data.get("responses"), list) else None,
                     seq_group=str(data.get("seq_group") or ""),
                 )
@@ -223,7 +225,7 @@ def _make_data_handler(store: RuleStore, log: RequestLog) -> type:
                         content_type = hv
 
                 range_hdr = self.headers.get("Range")
-                if range_hdr and range_hdr.startswith("bytes=") and body_bytes and rule.status == 200:
+                if range_hdr and range_hdr.startswith("bytes=") and body_bytes and rule.status == 200 and rule.truncate_bytes <= 0:
                     total_len = len(body_bytes)
                     spec = range_hdr[len("bytes="):].split(",")[0].strip()
                     s_part, _, e_part = spec.partition("-")
@@ -255,7 +257,15 @@ def _make_data_handler(store: RuleStore, log: RequestLog) -> type:
                         self.send_header(k, v)
                 self.end_headers()
                 if body_bytes and not is_head:
-                    self.wfile.write(body_bytes)
+                    if 0 < rule.truncate_bytes < len(body_bytes):
+                        try:
+                            self.wfile.write(body_bytes[: rule.truncate_bytes])
+                            self.wfile.flush()
+                        except Exception:
+                            pass
+                        self.close_connection = True
+                    else:
+                        self.wfile.write(body_bytes)
 
                 log.record(method, path, matched=True, rule_id=rule.rule_id, body=req_body_str)
             else:

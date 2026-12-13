@@ -174,6 +174,7 @@ from .mock import (
     mock_load_seed,
     mock_assert_switched,
 )
+from phone_pilot.core.harness_bridge import AppHarnessClient
 
 __all__ = [
     # Core
@@ -319,4 +320,5 @@ __all__ = [
     "find_vision_batch",
     "vision_scan",
     "perform_element_action",
+    "AppHarnessClient",
 ]

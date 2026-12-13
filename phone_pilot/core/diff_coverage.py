@@ -221,29 +221,172 @@ def find_jacococli_jar(explicit: Optional[str] = None) -> Optional[str]:
     return None
 
 
+_PP_JACOCO_EXPORTER_JAVA = """\
+import org.jacoco.core.analysis.Analyzer;
+import org.jacoco.core.analysis.CoverageBuilder;
+import org.jacoco.core.analysis.IBundleCoverage;
+import org.jacoco.core.tools.ExecFileLoader;
+import org.jacoco.report.DirectorySourceFileLocator;
+import org.jacoco.report.IReportVisitor;
+import org.jacoco.report.MultiSourceFileLocator;
+import org.jacoco.report.xml.XMLFormatter;
+import org.objectweb.asm.ClassReader;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Stream;
+
+public final class PPJacocoXmlExporter {
+    public static void main(String[] args) throws Exception {
+        List<File> execFiles = new ArrayList<>();
+        List<File> classDirs = new ArrayList<>();
+        List<File> srcDirs = new ArrayList<>();
+        String xmlOut = null;
+        for (int i = 0; i < args.length; i++) {
+            if ("--classfiles".equals(args[i]) && i + 1 < args.length) {
+                classDirs.add(new File(args[++i]));
+            } else if ("--sourcefiles".equals(args[i]) && i + 1 < args.length) {
+                srcDirs.add(new File(args[++i]));
+            } else if ("--xml".equals(args[i]) && i + 1 < args.length) {
+                xmlOut = args[++i];
+            } else if (!args[i].startsWith("--")) {
+                execFiles.add(new File(args[i]));
+            }
+        }
+        ExecFileLoader loader = new ExecFileLoader();
+        for (File ef : execFiles) {
+            if (ef.isFile()) {
+                loader.load(ef);
+            }
+        }
+        CoverageBuilder builder = new CoverageBuilder();
+        Analyzer analyzer = new Analyzer(loader.getExecutionDataStore(), builder);
+        Set<String> seenClasses = new HashSet<>();
+
+        for (File dir : classDirs) {
+            if (!dir.isDirectory()) continue;
+            try (Stream<Path> walk = Files.walk(dir.toPath())) {
+                for (Path p : (Iterable<Path>) walk::iterator) {
+                    String fn = p.getFileName().toString();
+                    if (!fn.endsWith(".class") || "R.class".equals(fn) || fn.startsWith("R$") || "BuildConfig.class".equals(fn)) {
+                        continue;
+                    }
+                    byte[] bytes = Files.readAllBytes(p);
+                    try {
+                        String clsName = new ClassReader(bytes).getClassName();
+                        if (!seenClasses.add(clsName)) {
+                            continue;
+                        }
+                        analyzer.analyzeClass(bytes, p.toString());
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        IBundleCoverage bundle = builder.getBundle("phone_pilot_diff");
+        XMLFormatter fmt = new XMLFormatter();
+        try (FileOutputStream fos = new FileOutputStream(xmlOut)) {
+            IReportVisitor visitor = fmt.createVisitor(fos);
+            visitor.visitInfo(loader.getSessionInfoStore().getInfos(), loader.getExecutionDataStore().getContents());
+            MultiSourceFileLocator loc = new MultiSourceFileLocator(4);
+            for (File s : srcDirs) {
+                if (s.isDirectory()) {
+                    loc.add(new DirectorySourceFileLocator(s, "UTF-8", 4));
+                }
+            }
+            visitor.visitBundle(bundle, loc);
+            visitor.visitEnd();
+        }
+    }
+}
+"""
+
+
+def _find_gradle_jacoco_classpath(javac_bin: str) -> Optional[str]:
+    """Build & cache a tiny zero-dependency JaCoCo XML exporter from standard AGP Gradle cache jars."""
+    gradle_cache = Path.home() / ".gradle" / "caches"
+    if not gradle_cache.is_dir():
+        return None
+
+    def _pick_latest(pattern: str) -> Optional[Path]:
+        hits = [
+            p
+            for p in gradle_cache.rglob(pattern)
+            if not p.name.endswith(("-sources.jar", "-javadoc.jar", "-runtime.jar"))
+        ]
+        if not hits:
+            return None
+        hits.sort(key=lambda p: p.name, reverse=True)
+        return hits[0]
+
+    core_jar = _pick_latest("org.jacoco.core-*.jar")
+    rep_jar = _pick_latest("org.jacoco.report-*.jar")
+    asm_jar = _pick_latest("asm-9.*.jar") or _pick_latest("asm-*.jar")
+    asm_commons = _pick_latest("asm-commons-9.*.jar") or _pick_latest("asm-commons-*.jar")
+    asm_tree = _pick_latest("asm-tree-9.*.jar") or _pick_latest("asm-tree-*.jar")
+    if not (core_jar and rep_jar and asm_jar and asm_tree):
+        return None
+
+    jars = [str(p) for p in (core_jar, rep_jar, asm_jar, asm_commons, asm_tree) if p is not None]
+    cache_dir = Path(tempfile.gettempdir()) / "pp_jacoco_exporter_v2"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cls_file = cache_dir / "PPJacocoXmlExporter.class"
+    src_file = cache_dir / "PPJacocoXmlExporter.java"
+    if not cls_file.is_file():
+        src_file.write_text(_PP_JACOCO_EXPORTER_JAVA, encoding="utf-8")
+        cp = os.pathsep.join(jars)
+        c_proc = subprocess.run(
+            [javac_bin, "-cp", cp, "-d", str(cache_dir), str(src_file)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+        if c_proc.returncode != 0 or not cls_file.is_file():
+            return None
+    return os.pathsep.join([str(cache_dir), *jars])
+
+
 def convert_jacoco_exec_to_xml(
-    exec_path: str | Path,
+    exec_path: str | Path | list[str | Path],
     class_dirs: list[str | Path],
     xml_out: str | Path,
     *,
     jacococli_jar: Optional[str] = None,
     source_dirs: Optional[list[str | Path]] = None,
 ) -> dict[str, Any]:
-    """Symbolize Android JaCoCo `.exec` into JaCoCo XML via `jacococli`."""
-    jar = find_jacococli_jar(jacococli_jar)
-    if not jar:
-        return {
-            "ok": False,
-            "error": "jacococli_jar_not_found",
-            "hint": "Set JACOCO_CLI_JAR or pass --jacococli-jar /path/to/jacococli.jar",
-        }
+    """Symbolize one or more Android JaCoCo `.exec` files into JaCoCo XML."""
     java_bin = shutil.which("java")
     if not java_bin:
         return {"ok": False, "error": "java_not_found"}
 
+    raw_execs = exec_path if isinstance(exec_path, (list, tuple)) else [exec_path]
+    exec_args = [str(Path(ep).expanduser().resolve()) for ep in raw_execs]
+
     out = Path(xml_out).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [java_bin, "-jar", jar, "report", str(Path(exec_path).expanduser().resolve())]
+
+    jar = find_jacococli_jar(jacococli_jar)
+    if jar:
+        cmd = [java_bin, "-jar", jar, "report", *exec_args]
+    else:
+        javac_bin = shutil.which("javac") or str(Path(java_bin).with_name("javac"))
+        cp = _find_gradle_jacoco_classpath(javac_bin) if Path(javac_bin).is_file() or shutil.which(javac_bin) else None
+        if not cp:
+            return {
+                "ok": False,
+                "error": "jacococli_jar_not_found",
+                "hint": "Set JACOCO_CLI_JAR or run an Android Gradle build once to populate org.jacoco.* in ~/.gradle/caches",
+            }
+        cmd = [java_bin, "-cp", cp, "PPJacocoXmlExporter", *exec_args]
+
     for cdir in class_dirs:
         cmd.extend(["--classfiles", str(Path(cdir).expanduser().resolve())])
     for sdir in (source_dirs or []):
@@ -445,10 +588,12 @@ def extract_diff_changed_lines(
     *,
     base_ref: str = "HEAD",
     diff_text: Optional[str] = None,
+    include_untracked: bool = False,
 ) -> dict[str, set[int]]:
     """Extract added/modified line numbers per repo-relative path from `git diff -U0`."""
+    cwd_path = Path(repo_path).expanduser().resolve()
+    cwd = str(cwd_path)
     if diff_text is None:
-        cwd = str(Path(repo_path).expanduser().resolve())
         proc = subprocess.run(
             ["git", "diff", "-U0", base_ref],
             cwd=cwd,
@@ -480,6 +625,33 @@ def extract_diff_changed_lines(
                 continue
             for ln in range(start, start + count):
                 changed[cur_file].add(ln)
+
+    if include_untracked:
+        u_proc = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+        )
+        if u_proc.returncode == 0:
+            skip_prefixes = (".venv/", "build/", "DerivedData/", "Pods/", "node_modules/", ".gradle/")
+            for raw_rel in u_proc.stdout.splitlines():
+                rel = _norm_path(raw_rel.strip())
+                if not rel or any(rel.startswith(sp) or f"/{sp}" in rel for sp in skip_prefixes):
+                    continue
+                if Path(rel).suffix.lower() not in _CODE_EXTENSIONS:
+                    continue
+                fp = cwd_path / rel
+                if fp.is_file():
+                    try:
+                        n_lines = len(fp.read_text(encoding="utf-8", errors="replace").splitlines())
+                        if n_lines > 0:
+                            changed.setdefault(rel, set()).update(range(1, n_lines + 1))
+                    except OSError:
+                        pass
+
     return {k: v for k, v in changed.items() if v}
 
 
@@ -517,6 +689,10 @@ def compute_diff_coverage(
     diff_text: Optional[str] = None,
     changed_lines: Optional[dict[str, set[int]]] = None,
     file_contents: Optional[dict[str, list[str]]] = None,
+    include_untracked: bool = False,
+    trust_symbolizer_lines: bool = False,
+    save_lcov_out: Optional[str | Path] = None,
+    save_xml_out: Optional[str | Path] = None,
 ) -> dict[str, Any]:
     """Compute dual-metric Diff Coverage (Real-device E2E & Merged with Unit) + AI hunks."""
     repo_root = Path(repo_path).expanduser().resolve()
@@ -525,7 +701,12 @@ def compute_diff_coverage(
     diff_map = (
         changed_lines
         if changed_lines is not None
-        else extract_diff_changed_lines(repo_root, base_ref=base_ref, diff_text=diff_text)
+        else extract_diff_changed_lines(
+            repo_root,
+            base_ref=base_ref,
+            diff_text=diff_text,
+            include_untracked=include_untracked,
+        )
     )
 
     total_exec = 0
@@ -559,6 +740,10 @@ def compute_diff_coverage(
         e2e_fc = _match_file_coverage(rel_path, e2e_map)
         unit_fc = _match_file_coverage(rel_path, unit_map)
 
+        # Pure declaration C/ObjC headers without inline bodies have no runtime instructions
+        if trust_symbolizer_lines and ext == ".h" and e2e_fc is None and unit_fc is None:
+            continue
+
         file_exec = 0
         file_e2e_hit = 0
         file_merged_hit = 0
@@ -572,7 +757,26 @@ def compute_diff_coverage(
             e2e_hits = e2e_fc.lines.get(ln, 0) if e2e_fc else 0
             unit_hits = unit_fc.lines.get(ln, 0) if unit_fc else 0
 
-            executable = e2e_known or unit_known or is_executable_source_line(code_text, ext)
+            if trust_symbolizer_lines and (e2e_fc is not None or unit_fc is not None):
+                if e2e_known or unit_known:
+                    executable = True
+                elif _METHOD_DECL_RE.match(code_text):
+                    # JVM/Clang often attach entry counter to the first body statement rather than signature line
+                    entry_ln = None
+                    for probe_ln in range(ln + 1, ln + 6):
+                        if (e2e_fc and probe_ln in e2e_fc.lines) or (unit_fc and probe_ln in unit_fc.lines):
+                            entry_ln = probe_ln
+                            break
+                    if entry_ln is not None:
+                        executable = True
+                        e2e_hits = e2e_fc.lines.get(entry_ln, 0) if e2e_fc else 0
+                        unit_hits = unit_fc.lines.get(entry_ln, 0) if unit_fc else 0
+                    else:
+                        executable = False
+                else:
+                    executable = False
+            else:
+                executable = e2e_known or unit_known or is_executable_source_line(code_text, ext)
             if not executable:
                 line_items.append(
                     {
@@ -765,6 +969,26 @@ def render_diff_coverage_html(
             "</section>"
         )
 
+    tiers_html = ""
+    tiers = report.get("tiers") or {}
+    if tiers:
+        t1 = tiers.get("sdk_core_and_adapter") or {}
+        t2 = tiers.get("demo_or_other") or {}
+        t1_cls = "val-e2e" if t1.get("passed", True) else "val-miss"
+        t2_cls = "val-e2e" if t2.get("passed", True) else "val-miss"
+        tiers_html = (
+            '<div class="hero">'
+            f'<div class="kpi"><div class="lbl">🛡️ SDK 核心 + Adapter 分级门禁（要求 100%）</div>'
+            f'<div class="val {t1_cls}">{t1.get("pct", 100.0)}%</div>'
+            f'<div class="sub">{t1.get("covered_lines", 0)} / {t1.get("executable_lines", 0)} 行 · '
+            f'{"PASS" if t1.get("passed", True) else "FAIL"}</div></div>'
+            f'<div class="kpi"><div class="lbl">🧪 Demo / 其他工程分级门禁（要求 ≥ {t2.get("required_pct", 90.0)}%）</div>'
+            f'<div class="val {t2_cls}">{t2.get("pct", 100.0)}%</div>'
+            f'<div class="sub">{t2.get("covered_lines", 0)} / {t2.get("executable_lines", 0)} 行 · '
+            f'{"PASS" if t2.get("passed", True) else "FAIL"}</div></div>'
+            "</div>"
+        )
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -813,6 +1037,7 @@ def render_diff_coverage_html(
     <div class="kpi"><div class="lbl">单测 + 真机合并 Diff 覆盖率</div><div class="val val-merged">{merged_pct}%</div><div class="sub">{merged_cov} / {exec_lines} 改动可执行行</div></div>
     <div class="kpi"><div class="lbl">未覆盖改动行数</div><div class="val val-miss">{uncovered_cnt}</div><div class="sub">{len(hunks)} 个未覆盖区间</div></div>
   </div>
+  {tiers_html}
   {hunks_html}
   {"".join(file_sections) or '<p style="color:#94a3b8;">当前 git diff 无改动可执行代码行。</p>'}
 </div>
@@ -842,6 +1067,10 @@ def collect_diff_coverage(
     out_html: Optional[str | Path] = None,
     out_json: Optional[str | Path] = None,
     run_dir: Optional[str | Path] = None,
+    include_untracked: bool = False,
+    trust_symbolizer_lines: bool = False,
+    save_lcov_out: Optional[str | Path] = None,
+    save_xml_out: Optional[str | Path] = None,
 ) -> dict[str, Any]:
     """End-to-end orchestrator: pull from probe (if needed) -> symbolize -> diff -> render."""
     e2e_cov: dict[str, FileCoverage] = {}
@@ -904,9 +1133,17 @@ def collect_diff_coverage(
             lcov_file = conv["lcov_path"]
 
         if jacoco_xml:
+            if save_xml_out:
+                sx = Path(save_xml_out).expanduser().resolve()
+                sx.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(jacoco_xml, sx)
             for k, v in parse_jacoco_xml(Path(jacoco_xml)).items():
                 e2e_cov.setdefault(k, FileCoverage(path=k)).merge_from(v)
         if lcov_file:
+            if save_lcov_out:
+                sl = Path(save_lcov_out).expanduser().resolve()
+                sl.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(lcov_file, sl)
             for k, v in parse_lcov(Path(lcov_file)).items():
                 e2e_cov.setdefault(k, FileCoverage(path=k)).merge_from(v)
         if merge_lcov:
@@ -922,6 +1159,8 @@ def collect_diff_coverage(
             e2e_coverage=e2e_cov,
             unit_coverage=unit_cov,
             base_ref=base_ref,
+            include_untracked=include_untracked,
+            trust_symbolizer_lines=trust_symbolizer_lines,
         )
     except Exception as exc:
         return {"ok": False, "stage": "git_diff", "error": str(exc)}

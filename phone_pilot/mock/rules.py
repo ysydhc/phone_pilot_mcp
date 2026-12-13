@@ -19,6 +19,7 @@ class Rule:
     body: dict | str | None = None
     headers: dict = field(default_factory=dict)
     delay_ms: int = 0
+    truncate_bytes: int = 0
     rule_id: str = ""
     responses: tuple[dict, ...] = ()
     seq_group: str = ""
@@ -61,6 +62,7 @@ class RuleStore:
         body: dict | str | None = None,
         headers: dict | None = None,
         delay_ms: int = 0,
+        truncate_bytes: int = 0,
         responses: list[dict] | tuple[dict, ...] | None = None,
         seq_group: str = "",
     ) -> str:
@@ -76,6 +78,7 @@ class RuleStore:
             body=body,
             headers=headers if headers is not None else {},
             delay_ms=delay_ms,
+            truncate_bytes=max(0, int(truncate_bytes)),
             rule_id=rule_id,
             responses=seq_tuple,
             seq_group=str(seq_group or ""),
@@ -116,6 +119,7 @@ class RuleStore:
                 body=step.get("body", rule.body),
                 headers=dict(step.get("headers") or rule.headers),
                 delay_ms=int(step.get("delay_ms", rule.delay_ms)),
+                truncate_bytes=int(step.get("truncate_bytes", rule.truncate_bytes)),
                 rule_id=rule.rule_id,
                 responses=rule.responses,
                 seq_group=rule.seq_group,
@@ -163,6 +167,7 @@ class RuleStore:
                 body=item.get("body"),
                 headers=item.get("headers") or {},
                 delay_ms=int(item.get("delay_ms", 0)),
+                truncate_bytes=int(item.get("truncate_bytes", 0)),
                 rule_id=rule_id,
                 responses=seq_tuple,
                 seq_group=str(item.get("seq_group") or ""),
