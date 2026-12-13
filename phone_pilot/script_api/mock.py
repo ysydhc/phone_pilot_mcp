@@ -166,6 +166,7 @@ def mock_set_rule(
     status: int = 200,
     headers: dict[str, str] | None = None,
     delay_ms: int = 0,
+    truncate_bytes: int = 0,
 ) -> dict[str, Any]:
     """添加或覆盖一条 mock 规则（经控制面客户端）。
 
@@ -191,7 +192,13 @@ def mock_set_rule(
         if handle is None:
             return {"ok": False, "error": "mock_server_not_running"}
         return handle.client.set_rule(
-            method, path, body, status=status, headers=headers, delay_ms=delay_ms
+            method,
+            path,
+            body,
+            status=status,
+            headers=headers,
+            delay_ms=delay_ms,
+            truncate_bytes=truncate_bytes,
         )
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -234,6 +241,7 @@ def mock_switch_rule(
     status: int = 200,
     headers: dict[str, str] | None = None,
     delay_ms: int = 0,
+    truncate_bytes: int = 0,
 ) -> dict[str, Any]:
     """切换一条 mock 规则：先删除旧规则，再设置新规则。
 
@@ -264,7 +272,14 @@ def mock_switch_rule(
     except Exception:
         pass
     return mock_set_rule(
-        ctx, method, path, body, status=status, headers=headers, delay_ms=delay_ms
+        ctx,
+        method,
+        path,
+        body,
+        status=status,
+        headers=headers,
+        delay_ms=delay_ms,
+        truncate_bytes=truncate_bytes,
     )
 
 

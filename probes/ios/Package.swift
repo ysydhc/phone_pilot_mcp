@@ -11,7 +11,10 @@ let package = Package(
         .target(
             name: "PhonePilotProbe",
             path: "Sources/PhonePilotProbe",
-            publicHeadersPath: "."
+            publicHeadersPath: ".",
+            cSettings: [
+                .define("DEBUG", .when(configuration: .debug))
+            ]
         )
     ]
 )

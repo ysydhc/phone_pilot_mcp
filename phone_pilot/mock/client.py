@@ -66,6 +66,7 @@ class MockControlClient:
         status: int = 200,
         headers: dict[str, str] | None = None,
         delay_ms: int = 0,
+        truncate_bytes: int = 0,
         responses: list[dict[str, Any]] | None = None,
         seq_group: str = "",
     ) -> dict[str, Any]:
@@ -77,6 +78,7 @@ class MockControlClient:
             "status": status,
             "headers": headers or {},
             "delay_ms": delay_ms,
+            "truncate_bytes": max(0, int(truncate_bytes)),
         }
         if responses:
             payload["responses"] = responses
