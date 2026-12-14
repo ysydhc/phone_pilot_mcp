@@ -35,12 +35,16 @@ class DashboardGenerator:
 
     def generate_html(
         self,
-        output_path: str = ".recordings/pp_dashboard.html",
+        output_path: Optional[str] = None,
         records: Optional[Sequence[ToolExecutionRecord]] = None,
         graph_data: Optional[dict[str, Any]] = None,
         graph_path: Optional[str] = None,
     ) -> str:
         """生成并写入自包含的 HTML 看板文件，返回文件绝对路径。"""
+        if not output_path or output_path in (".recordings/pp_dashboard.html", "./.recordings/pp_dashboard.html"):
+            from phone_pilot.core.storage import telemetry_dir
+
+            output_path = str(telemetry_dir() / "pp_dashboard.html")
         dataset = list(records) if records is not None else self.engine.load_records()
         metrics = self.engine.aggregate_metrics(dataset)
 

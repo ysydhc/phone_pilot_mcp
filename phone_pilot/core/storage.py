@@ -47,15 +47,58 @@ def _find_external_git_repo_root(
     return None
 
 
-def _external_repo_recordings_dir(repo_root: pathlib.Path) -> pathlib.Path:
-    """Resolve an out-of-repo `.recordings` path for an external Git repository."""
-    repo_name = safe_name(repo_root.name) or "external_repo"
-    doc_root = (os.getenv("AGENT_DOC_ROOT") or "").strip()
-    if doc_root:
-        return ensure_abs(str(pathlib.Path(doc_root) / repo_name / ".recordings"))
+def phone_pilot_home() -> pathlib.Path:
+    """Resolve the unified Phone Pilot home directory.
+
+    Priority:
+    1. ``$PHONE_PILOT_HOME``
+    2. ``$XDG_CACHE_HOME/phone_pilot``
+    3. ``~/.cache/phone_pilot``
+
+    Hierarchical layout under ``phone_pilot_home()``:
+    - ``telemetry/``   — global telemetry JSONL, dashboard HTML, and backups (protected)
+    - ``knowledge/``   — UI graphs, exploration mindmaps, healing experience, vision cache (protected)
+    - ``wda/``         — iOS WDA DerivedData and runtime supervisor state
+    - ``workspaces/``  — per-repo evictable artifacts (``runs/``, ``recordings/``, ``logcat/``)
+    """
+    env_home = (os.getenv("PHONE_PILOT_HOME") or "").strip()
+    if env_home:
+        return ensure_abs(env_home)
     cache_home = (os.getenv("XDG_CACHE_HOME") or "").strip()
-    base = pathlib.Path(cache_home) if cache_home else (pathlib.Path.home() / ".cache")
-    return ensure_abs(str(base / "phone_pilot" / repo_name / ".recordings"))
+    base = pathlib.Path(cache_home).expanduser() if cache_home else (pathlib.Path.home() / ".cache")
+    return ensure_abs(str(base / "phone_pilot"))
+
+
+def telemetry_dir() -> pathlib.Path:
+    """Global centralized telemetry directory (``<home>/telemetry``)."""
+    return (phone_pilot_home() / "telemetry").resolve()
+
+
+def telemetry_log_path() -> pathlib.Path:
+    """Global centralized telemetry JSONL file path."""
+    env_path = (os.getenv("PHONE_PILOT_TELEMETRY_PATH") or "").strip()
+    if env_path:
+        return ensure_abs(env_path)
+    return (telemetry_dir() / "pp_telemetry.jsonl").resolve()
+
+
+def knowledge_dir(subdir: str = "") -> pathlib.Path:
+    """Global protected knowledge asset directory (``<home>/knowledge[/subdir]``)."""
+    base = phone_pilot_home() / "knowledge"
+    if subdir and subdir.strip():
+        return (base / subdir.strip().strip("/")).resolve()
+    return base.resolve()
+
+
+def workspaces_dir() -> pathlib.Path:
+    """Global per-repository evictable workspace root (``<home>/workspaces``)."""
+    return (phone_pilot_home() / "workspaces").resolve()
+
+
+def _external_repo_recordings_dir(repo_root: pathlib.Path) -> pathlib.Path:
+    """Resolve an out-of-repo workspace path under ``<home>/workspaces/<repo>``."""
+    repo_name = safe_name(repo_root.name) or "external_repo"
+    return (workspaces_dir() / repo_name).resolve()
 
 
 def recordings_root(out_dir: Optional[str] = None) -> pathlib.Path:

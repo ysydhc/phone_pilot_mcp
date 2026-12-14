@@ -305,10 +305,10 @@ def test_recordings_root_isolates_external_git_repo(tmp_path, monkeypatch):
     monkeypatch.delenv("PHONE_PILOT_RECORDINGS_DIR", raising=False)
     monkeypatch.delenv("PHONE_PILOT_CACHE_DIR", raising=False)
     monkeypatch.delenv("PHONE_PILOT_ALLOW_REPO_RECORDINGS", raising=False)
-    monkeypatch.setenv("AGENT_DOC_ROOT", str(tmp_path / "external_docs"))
+    monkeypatch.setenv("PHONE_PILOT_HOME", str(tmp_path / "pp_home"))
 
     expected = (
-        tmp_path / "external_docs" / "external-client-repo" / ".recordings"
+        tmp_path / "pp_home" / "workspaces" / "external-client-repo"
     ).resolve()
 
     assert storage.recordings_root(None) == expected
@@ -318,7 +318,9 @@ def test_recordings_root_isolates_external_git_repo(tmp_path, monkeypatch):
 
     monkeypatch.delenv("PHONE_PILOT_TELEMETRY_PATH", raising=False)
     engine = TelemetryScoreEngine()
-    assert engine.log_path == (expected / "pp_telemetry.jsonl").resolve()
+    assert engine.log_path == (
+        tmp_path / "pp_home" / "telemetry" / "pp_telemetry.jsonl"
+    ).resolve()
     # Business repo remains 100% untouched
     assert not (ext_repo / ".recordings").exists()
     assert not (subdir / ".recordings").exists()

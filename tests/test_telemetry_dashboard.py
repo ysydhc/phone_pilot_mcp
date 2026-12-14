@@ -190,3 +190,74 @@ def test_cli_dashboard_command(tmp_path):
     ret = cli_main(["dashboard", "--output", out_html])
     assert ret == 0
     assert pathlib.Path(out_html).exists()
+
+
+def test_pytest_telemetry_suppression_no_pollution(tmp_path, monkeypatch):
+    monkeypatch.setenv("PHONE_PILOT_HOME", str(tmp_path / "pp_home"))
+    monkeypatch.delenv("PHONE_PILOT_TELEMETRY_PATH", raising=False)
+    monkeypatch.delenv("PHONE_PILOT_TELEMETRY_IN_PYTEST", raising=False)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_dummy.py::test_x")
+
+    rec = record_tool_telemetry("phone_tap", platform="android", device_serial="test_serial", ok=False)
+    assert rec.tool_name == "phone_tap"
+    # Production telemetry file must NOT be created or polluted during pytest
+    prod_file = tmp_path / "pp_home" / "telemetry" / "pp_telemetry.jsonl"
+    assert not prod_file.exists()
+
+
+def test_sanitize_telemetry_file_preserves_real_and_backs_up(tmp_path):
+    from phone_pilot.core.telemetry.score_engine import sanitize_telemetry_file
+
+    log_file = tmp_path / "pp_telemetry.jsonl"
+    engine = TelemetryScoreEngine(log_path=str(log_file))
+    # 1 synthetic pytest record + 1 real device record
+    engine.record(ToolExecutionRecord(tool_name="phone_tap", device_serial="test_serial", ok=False, latency_ms=0.1))
+    engine.record(ToolExecutionRecord(tool_name="phone_get_page_state", device_serial="mzifovk7kf4dfucy", ok=True, latency_ms=1420.0))
+
+    dry = sanitize_telemetry_file(log_file, dry_run=True)
+    assert dry["total"] == 2 and dry["removed"] == 1 and dry["kept"] == 1
+    assert len(engine.load_records()) == 2  # untouched in dry_run
+
+    real_res = sanitize_telemetry_file(log_file, dry_run=False)
+    assert real_res["removed"] == 1 and real_res["kept"] == 1
+    assert pathlib.Path(real_res["backup_path"]).is_file()
+    remaining = engine.load_records()
+    assert len(remaining) == 1
+    assert remaining[0].device_serial == "mzifovk7kf4dfucy"
+
+
+def test_tidy_loose_root_files_lossless_relocation(tmp_path, monkeypatch):
+    from phone_pilot.core.storage_gc import tidy_loose_root_files
+
+    pp_home = tmp_path / "pp_home"
+    pp_home.mkdir()
+    monkeypatch.setenv("PHONE_PILOT_HOME", str(pp_home))
+    (pp_home / "config.json").write_text('{"governance":{}}', encoding="utf-8")
+    (pp_home / "bilibili_result.json").write_text('{"nodes":[]}', encoding="utf-8")
+
+    dry = tidy_loose_root_files(dry_run=True)
+    assert dry["planned_count"] == 1 and dry["moved_count"] == 0
+    assert (pp_home / "bilibili_result.json").exists()
+
+    applied = tidy_loose_root_files(dry_run=False)
+    assert applied["moved_count"] == 1
+    assert (pp_home / "config.json").exists()  # config.json stays at root
+    assert not (pp_home / "bilibili_result.json").exists()
+    assert (pp_home / "knowledge" / "explorations" / "bilibili_result.json").is_file()
+
+
+def test_page_state_duplicate_element_pruning():
+    from types import SimpleNamespace
+    from phone_pilot.core.ui_node import UINode
+    from phone_pilot.mcp._page_state_tools import _collect_page_elements
+
+    dup_a = UINode(text="Ad Types", bounds="[0,366][1206,459]", class_name="XCUIElementTypeOther", resource_id="Ad Types")
+    dup_b = UINode(text="Ad Types", bounds="[0,366][1206,459]", class_name="XCUIElementTypeOther", resource_id="Ad Types")
+    uniq = UINode(text="调试环境", bounds="[954,168][1182,303]", class_name="XCUIElementTypeButton", clickable=True, resource_id="调试环境")
+    fake_driver = SimpleNamespace(ui=SimpleNamespace(dump_ui_nodes=lambda: [dup_a, dup_b, uniq]))
+
+    elements, _, _ = _collect_page_elements(fake_driver, include_invisible=False)
+    assert len(elements) == 2
+    labels = [e["label"] for e in elements]
+    assert labels.count("Ad Types") == 1
+    assert "调试环境" in labels

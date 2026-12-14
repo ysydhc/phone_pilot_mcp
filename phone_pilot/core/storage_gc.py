@@ -188,18 +188,30 @@ def discover_recordings_roots(
             pass
 
     if all_projects:
-        xdg = (os.environ.get("XDG_CACHE_HOME") or "").strip()
-        cache_base = pathlib.Path(xdg).expanduser() if xdg else (pathlib.Path.home() / ".cache")
-        pp_cache = cache_base / "phone_pilot"
+        from phone_pilot.core.storage import phone_pilot_home, workspaces_dir
+
+        pp_cache = phone_pilot_home()
+        protected_top = frozenset({"wda", "telemetry", "knowledge", "workspaces"})
         try:
+            # 1. Unified hierarchical layout: <home>/workspaces/<repo>
+            ws_dir = workspaces_dir()
+            if ws_dir.is_dir():
+                for child in sorted(ws_dir.iterdir()):
+                    if child.is_dir():
+                        _add(child)
+                        if (child / ".recordings").is_dir():
+                            _add(child / ".recordings")
+
+            # 2. Legacy layout under <home>/<repo>/.recordings (never touch telemetry/knowledge/wda)
             if pp_cache.is_dir():
                 _add(pp_cache / ".recordings")
                 for child in sorted(pp_cache.iterdir()):
-                    if child.is_dir() and child.name != "wda":
+                    if child.is_dir() and child.name not in protected_top:
                         _add(child / ".recordings")
         except OSError:
             pass
 
+        # 3. Legacy $AGENT_DOC_ROOT/<repo>/.recordings
         doc_root = (os.environ.get("AGENT_DOC_ROOT") or "").strip()
         if doc_root:
             dr = pathlib.Path(doc_root).expanduser()
@@ -212,6 +224,53 @@ def discover_recordings_roots(
                 pass
 
     return roots
+
+
+def tidy_loose_root_files(*, dry_run: bool = True) -> dict[str, Any]:
+    """Losslessly relocate loose JSON artifacts (e.g. exploration dumps) from
+    ``phone_pilot_home()`` root into ``<home>/knowledge/explorations/``.
+
+    Safety invariant: NEVER deletes any file; skips if destination already exists.
+    """
+    from phone_pilot.core.storage import knowledge_dir, phone_pilot_home
+
+    home = phone_pilot_home()
+    dest_dir = knowledge_dir("explorations")
+    keep_root_files = frozenset({"config.json"})
+
+    planned: list[dict[str, str]] = []
+    moved: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+
+    if not home.is_dir():
+        return {"ok": True, "dry_run": dry_run, "planned": [], "moved": [], "skipped": []}
+
+    for entry in sorted(home.iterdir()):
+        if not entry.is_file() or entry.suffix.lower() != ".json":
+            continue
+        if entry.name in keep_root_files:
+            continue
+        target = dest_dir / entry.name
+        item = {"src": str(entry), "dst": str(target)}
+        if target.exists():
+            skipped.append({**item, "reason": "destination_exists"})
+            continue
+        planned.append(item)
+        if not dry_run:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(entry), str(target))
+            moved.append(item)
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "planned_count": len(planned),
+        "moved_count": len(moved),
+        "skipped_count": len(skipped),
+        "planned": planned,
+        "moved": moved,
+        "skipped": skipped,
+    }
 
 
 def _prune_run_index(runs_dir: pathlib.Path, *, dry_run: bool) -> int:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import time
 from typing import Any, Optional
 
 from phone_pilot.core import ui_snapshot_cache
@@ -17,6 +18,8 @@ from phone_pilot.mcp._helpers import get_driver, _resolve_device_serial
 
 
 PAGE_ELEMENTS_CACHE_TTL_S: float = 30.0
+_SCREEN_SIZE_TTL_S: float = 300.0
+_SCREEN_SIZE_CACHE: dict[tuple[str, str], tuple[int, int, float]] = {}
 
 
 def _cache_page_elements(
@@ -199,9 +202,10 @@ def _collect_page_elements(
 
     all_texts = collect_ui_texts(nodes)
 
-    # Build interactive elements list
+    # Build interactive elements list (with exact duplicate pruning for iOS/WDA wrapper trees)
     elements: list[dict] = []
     scrollable_areas: list[dict] = []
+    seen_elem_keys: set[tuple] = set()
 
     for node in nodes:
         # Detect scrollable areas
@@ -267,6 +271,17 @@ def _collect_page_elements(
 
         label = _build_element_label(node)
         elem_type = _classify_element(node.class_name)
+        dedup_key = (
+            elem_type,
+            label,
+            tuple(bounds) if bounds else None,
+            bool(node.clickable),
+            bool(node.scrollable),
+            rid,
+        )
+        if dedup_key in seen_elem_keys:
+            continue
+        seen_elem_keys.add(dedup_key)
 
         elements.append(
             {
@@ -359,53 +374,76 @@ async def phone_get_page_state(
     try:
         driver = get_driver(serial, plat)
 
-        # 1. Get current activity
-        activity_info = driver.ui.get_current_activity()
+        # 1. Screen size (cached per device for 300s to avoid redundant RPC)
+        def _get_screen_size_cached() -> tuple[int, int]:
+            cache_key = (plat, serial)
+            now_m = time.monotonic()
+            cached = _SCREEN_SIZE_CACHE.get(cache_key)
+            if cached is not None and (now_m - cached[2]) < _SCREEN_SIZE_TTL_S:
+                return cached[0], cached[1]
+            try:
+                w, h = driver.screen.get_screen_size()
+                if w > 0 and h > 0:
+                    _SCREEN_SIZE_CACHE[cache_key] = (int(w), int(h), now_m)
+                return int(w), int(h)
+            except Exception:
+                return 0, 0
 
-        # 2. Get screen size
-        try:
-            width, height = driver.screen.get_screen_size()
-        except Exception:
-            width, height = 0, 0
+        def _fetch_ime() -> dict:
+            default_ime = {
+                "visible": False,
+                "package": "",
+                "service": "",
+                "bounds": None,
+                "height": 0,
+                "source": "unavailable",
+            }
+            try:
+                ime_fn = getattr(getattr(driver, "ui", None), "get_ime_state", None)
+                if callable(ime_fn):
+                    raw_ime = ime_fn()
+                    if isinstance(raw_ime, dict):
+                        return {
+                            "visible": bool(raw_ime.get("visible", False)),
+                            "package": str(raw_ime.get("package") or ""),
+                            "service": str(raw_ime.get("service") or ""),
+                            "bounds": raw_ime.get("bounds"),
+                            "height": int(raw_ime.get("height") or 0),
+                            "source": str(raw_ime.get("source") or "unknown"),
+                        }
+            except Exception:
+                pass
+            return default_ime
 
-        # 2.5 Get IME (soft keyboard) state and multi-window stack (Android/iOS)
-        ime_state: dict = {
-            "visible": False,
-            "package": "",
-            "service": "",
-            "bounds": None,
-            "height": 0,
-            "source": "unavailable",
-        }
-        window_stack: list[dict] = []
-        try:
-            ime_fn = getattr(getattr(driver, "ui", None), "get_ime_state", None)
-            if callable(ime_fn):
-                raw_ime = ime_fn()
-                if isinstance(raw_ime, dict):
-                    ime_state = {
-                        "visible": bool(raw_ime.get("visible", False)),
-                        "package": str(raw_ime.get("package") or ""),
-                        "service": str(raw_ime.get("service") or ""),
-                        "bounds": raw_ime.get("bounds"),
-                        "height": int(raw_ime.get("height") or 0),
-                        "source": str(raw_ime.get("source") or "unknown"),
-                    }
-        except Exception:
-            pass
-        try:
-            win_fn = getattr(getattr(driver, "ui", None), "get_window_stack", None)
-            if callable(win_fn):
-                raw_wins = win_fn()
-                if isinstance(raw_wins, list):
-                    window_stack = raw_wins
-        except Exception:
-            pass
+        def _fetch_windows() -> list[dict]:
+            try:
+                win_fn = getattr(getattr(driver, "ui", None), "get_window_stack", None)
+                if callable(win_fn):
+                    raw_wins = win_fn()
+                    if isinstance(raw_wins, list):
+                        return raw_wins
+            except Exception:
+                pass
+            return []
 
-        # 3. Collect elements via shared helper and cache for 30s
-        elements, scrollable_areas, all_texts = _collect_page_elements(
-            driver, include_invisible=include_invisible
-        )
+        # 2. Fetch activity, screen size, IME, window stack, and UI nodes concurrently
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="pp-page-state") as pool:
+            f_act = pool.submit(driver.ui.get_current_activity)
+            f_size = pool.submit(_get_screen_size_cached)
+            f_ime = pool.submit(_fetch_ime)
+            f_wins = pool.submit(_fetch_windows)
+            f_elems = pool.submit(
+                _collect_page_elements, driver, include_invisible=include_invisible
+            )
+
+            activity_info = f_act.result()
+            width, height = f_size.result()
+            ime_state = f_ime.result()
+            window_stack = f_wins.result()
+            elements, scrollable_areas, all_texts = f_elems.result()
+
         _cache_page_elements(
             plat, serial, include_invisible, elements, scrollable_areas, all_texts
         )

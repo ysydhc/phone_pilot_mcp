@@ -1312,3 +1312,73 @@ def _build_element_ops(ctx: ScriptContext) -> dict:
     except Exception:
         pass
     return ops
+
+
+# ---------------------------------------------------------------------------
+# Lightweight script_api telemetry instrumentation (channel="script_api")
+# ---------------------------------------------------------------------------
+
+def _wrap_script_action_telemetry(fn, action_name: str):
+    import functools
+
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        t0 = time.perf_counter()
+        ok = True
+        err = ""
+        res = None
+        try:
+            res = fn(*args, **kwargs)
+            if isinstance(res, dict) and res.get("ok") is False:
+                ok = False
+                err = str(res.get("error") or res.get("message") or "action_failed")
+            return res
+        except Exception as exc:
+            ok = False
+            err = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            try:
+                ctx = args[0] if args else kwargs.get("ctx")
+                plat = str(
+                    getattr(getattr(ctx, "driver", None), "platform", None)
+                    or getattr(ctx, "platform", None)
+                    or "android"
+                )
+                serial = str(getattr(ctx, "device_serial", "") or "")
+                from phone_pilot.core.telemetry.score_engine import record_tool_telemetry
+
+                record_tool_telemetry(
+                    f"script.{action_name}",
+                    platform=plat,
+                    device_serial=serial,
+                    ok=ok,
+                    error=err,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                    channel="script_api",
+                )
+            except Exception:
+                pass
+
+    return _wrapped
+
+
+for _act_name in (
+    "clear_background",
+    "reset_home_screen",
+    "restart_app_pkg",
+    "launch_from_home",
+    "screenshot",
+    "swipe",
+    "type_text",
+    "keyevent",
+    "tap_xy",
+    "tap_when_ready",
+    "safe_tap",
+    "safe_close",
+    "unlock_device",
+    "dump_ui",
+):
+    _orig_fn = globals().get(_act_name)
+    if callable(_orig_fn):
+        globals()[_act_name] = _wrap_script_action_telemetry(_orig_fn, _act_name)

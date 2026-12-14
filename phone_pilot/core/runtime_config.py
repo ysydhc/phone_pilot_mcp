@@ -264,6 +264,9 @@ def get_wda_workspace_dir(explicit: Optional[str | pathlib.Path] = None) -> path
     cfg_val = _cfg_lookup("wda", "workspace_dir", None)
     if isinstance(cfg_val, str) and cfg_val.strip():
         return pathlib.Path(cfg_val.strip()).expanduser().resolve()
+    env_home = (os.environ.get("PHONE_PILOT_HOME") or "").strip()
+    if env_home:
+        return (pathlib.Path(env_home).expanduser() / "wda").resolve()
     return (_cache_base_dir() / "phone_pilot" / "wda").resolve()
 
 
@@ -282,15 +285,15 @@ def get_wda_runtime_dir(
 
 
 def get_wda_idle_ttl_s(explicit: Optional[float] = None) -> float:
-    """WDA idle auto-reclaim timeout in seconds (default 1800s = 30m; 0 = disabled)."""
+    """WDA idle auto-reclaim timeout in seconds (default 3600s = 60m; 0 = disabled)."""
     if explicit is not None:
         return max(0.0, _parse_float(explicit, 0.0))
     if not is_governance_enabled():
         return 0.0
     env_val = os.environ.get("PHONE_PILOT_WDA_IDLE_TTL_S")
     if env_val is not None and env_val.strip() != "":
-        return max(0.0, _parse_float(env_val, 1800.0))
-    return max(0.0, _parse_float(_cfg_lookup("wda", "idle_ttl_s", 1800.0), 1800.0))
+        return max(0.0, _parse_float(env_val, 3600.0))
+    return max(0.0, _parse_float(_cfg_lookup("wda", "idle_ttl_s", 3600.0), 3600.0))
 
 
 def get_wda_max_age_s(explicit: Optional[float] = None) -> float:

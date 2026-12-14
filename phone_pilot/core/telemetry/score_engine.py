@@ -58,6 +58,7 @@ class ToolExecutionRecord:
     call_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     timestamp: float = field(default_factory=time.time)
     score: float = 0.0
+    channel: str = "mcp"  # "mcp" | "script_api" | "cli"
 
     def compute_score(self) -> float:
         """根据四维度模型计算 0-100 的综合执行得分。"""
@@ -129,6 +130,7 @@ class ToolExecutionRecord:
             call_id=str(data.get("call_id", uuid.uuid4().hex[:12])),
             timestamp=float(data.get("timestamp", time.time())),
             score=float(data.get("score", 0.0)),
+            channel=str(data.get("channel", "mcp")),
         )
         if rec.score == 0.0:
             rec.compute_score()
@@ -142,13 +144,9 @@ class TelemetryScoreEngine:
         if log_path:
             self.log_path = pathlib.Path(log_path).expanduser().resolve()
         else:
-            env_path = os.environ.get("PHONE_PILOT_TELEMETRY_PATH")
-            if env_path:
-                self.log_path = pathlib.Path(env_path).expanduser().resolve()
-            else:
-                from phone_pilot.core.storage import recordings_root
+            from phone_pilot.core.storage import telemetry_log_path
 
-                self.log_path = (recordings_root() / "pp_telemetry.jsonl").resolve()
+            self.log_path = telemetry_log_path()
 
     def record(self, record: ToolExecutionRecord) -> ToolExecutionRecord:
         """追加一条遥测记录至本地存储。"""
@@ -299,8 +297,111 @@ class TelemetryScoreEngine:
         }
 
 
-# 全局默认单例与便捷打分记录入口
-_default_engine = TelemetryScoreEngine()
+_MOCK_TEST_SERIALS: frozenset[str] = frozenset({
+    "test",
+    "test_serial",
+    "dev1",
+    "dev-1",
+    "dev123",
+    "s1",
+    "mock-serial",
+    "serial-1",
+    "fake-1",
+    "test-device",
+    "android-selected",
+    "offline-retry-device",
+    "some-serial",
+    "ios-1",
+    "emu-5554",
+    "HDC-SERIAL-01",
+    "harmony-serial-001",
+    "harmony-serial-004",
+    "00008030-001234560A80802E",
+    "11111111-2222-3333-4444-555555555555",
+    "606174FC-4664-48B9-9A9B-061157DC2819",
+})
+
+
+def _is_pytest_telemetry_suppressed() -> bool:
+    """Suppress implicit production telemetry writes during pytest runs unless explicitly opted in."""
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    if os.environ.get("PHONE_PILOT_TELEMETRY_PATH", "").strip():
+        return False
+    if os.environ.get("PHONE_PILOT_TELEMETRY_IN_PYTEST", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    return True
+
+
+def is_synthetic_test_record(data: dict[str, Any]) -> bool:
+    """Identify synthetic pytest/demo telemetry records conservatively (never flags real device calls)."""
+    call_id = str(data.get("call_id") or "")
+    if call_id.startswith("call-20261102-"):
+        return True
+    serial = str(data.get("device_serial") or "").strip()
+    if serial in _MOCK_TEST_SERIALS:
+        return True
+    lat = float(data.get("latency_ms", 0.0) or 0.0)
+    if not serial and lat < 5.0:
+        return True
+    return False
+
+
+def sanitize_telemetry_file(
+    log_path: Optional[str | pathlib.Path] = None,
+    *,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Safely remove synthetic pytest pollution from a telemetry JSONL file.
+
+    Safety invariants:
+    - Defaults to ``dry_run=True`` (no file mutation).
+    - Always writes a timestamped backup to ``<parent>/archive/`` before modifying.
+    - Preserves 100% of real device records.
+    """
+    import shutil
+
+    target = pathlib.Path(log_path).expanduser().resolve() if log_path else TelemetryScoreEngine().log_path
+    if not target.is_file():
+        return {"ok": True, "dry_run": dry_run, "path": str(target), "total": 0, "kept": 0, "removed": 0}
+
+    kept_lines: list[str] = []
+    removed = 0
+    total = 0
+    for line in target.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        total += 1
+        try:
+            obj = json.loads(s)
+        except Exception:
+            kept_lines.append(s)
+            continue
+        if isinstance(obj, dict) and is_synthetic_test_record(obj):
+            removed += 1
+        else:
+            kept_lines.append(s)
+
+    backup_path = ""
+    if not dry_run and removed > 0:
+        archive_dir = target.parent / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        backup = archive_dir / f"{target.stem}.backup.{ts}{target.suffix}"
+        shutil.copy2(str(target), str(backup))
+        backup_path = str(backup)
+        target.write_text(("\n".join(kept_lines) + "\n") if kept_lines else "", encoding="utf-8")
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "path": str(target),
+        "backup_path": backup_path,
+        "total": total,
+        "kept": len(kept_lines),
+        "removed": removed,
+    }
 
 
 def record_tool_telemetry(
@@ -319,6 +420,7 @@ def record_tool_telemetry(
     underlying_action: str = "",
     healing_details: Optional[dict[str, Any]] = None,
     response_summary: Optional[dict[str, Any]] = None,
+    channel: str = "mcp",
     engine: Optional[TelemetryScoreEngine] = None,
 ) -> ToolExecutionRecord:
     """记录一次工具调用的端侧执行表现并返回记录对象。"""
@@ -337,6 +439,10 @@ def record_tool_telemetry(
         underlying_action=underlying_action,
         healing_details=healing_details or {},
         response_summary=response_summary or {},
+        channel=channel,
     )
-    target_engine = engine or _default_engine
+    if engine is None and _is_pytest_telemetry_suppressed():
+        rec.compute_score()
+        return rec
+    target_engine = engine if engine is not None else TelemetryScoreEngine()
     return target_engine.record(rec)

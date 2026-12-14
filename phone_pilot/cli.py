@@ -255,13 +255,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             p.add_argument(
                 "--output",
-                default=".recordings/pp_dashboard.html",
-                help="Dashboard HTML output path.",
+                default="",
+                help="Dashboard HTML output path (default: <PHONE_PILOT_HOME>/telemetry/pp_dashboard.html).",
             )
             p.add_argument(
                 "--telemetry",
                 default="",
-                help="Path to telemetry JSONL file.",
+                help="Path to telemetry JSONL file (default: <PHONE_PILOT_HOME>/telemetry/pp_telemetry.jsonl).",
             )
             p.add_argument(
                 "--graph",
@@ -272,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
             from phone_pilot.core.telemetry.dashboard import DashboardGenerator
 
             gen = DashboardGenerator(telemetry_path=ns.telemetry or None)
-            out = gen.generate_html(output_path=ns.output, graph_path=ns.graph or None)
+            out = gen.generate_html(output_path=ns.output or None, graph_path=ns.graph or None)
             print(f"Phone Pilot Dashboard generated successfully: {out}")
             return 0
 
