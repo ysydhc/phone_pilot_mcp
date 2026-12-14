@@ -157,8 +157,10 @@ def _run_cov_cli(argv: list[str]) -> int:
     p_col.add_argument("--merge-jacoco-xml", default="", help="Unit test JaCoCo XML to merge.")
     p_col.add_argument("--class-dir", action="append", default=[], help="Compiled .class dir(s) for JaCoCo.")
     p_col.add_argument("--source-dir", action="append", default=[], help="Source dir(s) for JaCoCo.")
-    p_col.add_argument("--binary", default="", help="Mach-O executable path for iOS llvm-cov.")
+    p_col.add_argument("--binary", action="append", default=[], help="Mach-O executable/bundle path(s) for iOS llvm-cov (repeatable).")
     p_col.add_argument("--jacococli-jar", default="", help="Explicit path to jacococli.jar.")
+    p_col.add_argument("--include-tests", action="store_true", help="Include unit/UI test source files in diff denominator.")
+    p_col.add_argument("--no-untracked", action="store_true", help="Skip untracked new source files when diffing working tree.")
     p_col.add_argument("--out", default="", help="Output standalone HTML report path.")
     p_col.add_argument("--json-out", default="", help="Output structured JSON report path.")
     p_col.add_argument("--run-dir", default="", help="RunSession dir to save diff_coverage.json for 4-in-1 report.")
@@ -173,6 +175,7 @@ def _run_cov_cli(argv: list[str]) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
+    bins = [b for b in (ns.binary or []) if str(b).strip()]
     report = collect_diff_coverage(
         repo_path=ns.repo,
         platform=ns.platform,
@@ -188,11 +191,14 @@ def _run_cov_cli(argv: list[str]) -> int:
         merge_jacoco_xml=ns.merge_jacoco_xml or None,
         class_dirs=ns.class_dir or None,
         source_dirs=ns.source_dir or None,
-        binary_path=ns.binary or None,
+        binary_path=bins[0] if bins else None,
+        extra_binaries=bins[1:] if len(bins) > 1 else None,
         jacococli_jar=ns.jacococli_jar or None,
         out_html=ns.out or None,
         out_json=ns.json_out or None,
         run_dir=ns.run_dir or None,
+        include_untracked=(False if ns.no_untracked else None),
+        exclude_tests=(not bool(ns.include_tests)),
     )
 
     if ns.json:

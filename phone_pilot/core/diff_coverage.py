@@ -90,6 +90,109 @@ _CONTROL_FLOW_RE = re.compile(
 _METHOD_DECL_RE = re.compile(
     r"^\s*(?:[-+]\s*\([^)]+\)|(?:public|private|protected|internal|static|final|synchronized|override|fun|def|func)\b)"
 )
+_COMPILE_TIME_CONST_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:(?:public|private|protected)\s+)?(?:static\s+final|final\s+static)\s+"
+    r"(?:int|long|boolean|float|double|byte|short|char|String)\s+[A-Za-z0-9_]+\s*=\s*"
+    r"(?:\"[^\"\\]*(?:\\.[^\"\\]*)*\"|'[^'\\]*(?:\\.[^'\\]*)*'|true|false|-?(?:0[xX][0-9a-fA-F_]+[lL]?|[0-9][0-9_]*(?:\.[0-9_]+)?[lLfFdD]?))\s*;"
+    r"|(?:extern\s+|static\s+)?NSString\s*\*\s*const\s+[A-Za-z0-9_]+\s*=\s*@\"[^\"]*\"\s*;"
+    r")\s*$"
+)
+_TEST_DIR_SEGMENTS = {"test", "tests", "androidtest", "__tests__", "uitests"}
+_TEST_FILE_PATTERNS = (
+    re.compile(r".*(?:Test|Tests|Spec)\.(?:java|kt|m|mm|swift)$"),
+    re.compile(r"^(?:test_.*|.*_test)\.py$"),
+    re.compile(r".*_test\.go$"),
+    re.compile(r".*\.(?:test|spec)\.(?:js|jsx|ts|tsx)$"),
+)
+
+
+def is_test_source_path(rel_path: str) -> bool:
+    """Return True when `rel_path` belongs to a unit/UI test suite or test-only fixture tree."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p]
+    for part in parts[:-1]:
+        low = part.lower()
+        if low in _TEST_DIR_SEGMENTS or low.endswith("tests") or low.startswith("test_"):
+            return True
+    fname = parts[-1]
+    return any(pat.match(fname) for pat in _TEST_FILE_PATTERNS)
+
+
+def _macho_has_llvm_covmap(path: Path) -> bool:
+    """Fast binary check (`<5ms`) verifying Mach-O contains Clang source-based coverage mapping."""
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        data = path.read_bytes()
+        return (b"__llvm_covmap" in data) or (b"__llvm_covfun" in data)
+    except OSError:
+        return False
+
+
+def _resolve_bundle_executable(cand: Path) -> Optional[Path]:
+    """Resolve `.app` / `.framework` bundle directory to its inner Mach-O binary if needed."""
+    p = cand.expanduser().resolve()
+    if p.is_file():
+        return p
+    if p.is_dir() and p.suffix in (".app", ".framework"):
+        inner = p / p.stem
+        if inner.is_file():
+            return inner
+    return None
+
+
+def resolve_ios_coverage_binaries(
+    binary_path: str | Path,
+    *,
+    extra_binaries: Optional[list[str | Path]] = None,
+    auto_discover: bool = True,
+) -> list[Path]:
+    """Resolve primary + extra iOS Mach-O binaries and auto-discover instrumented sibling `.app`/`.framework` targets."""
+    resolved: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Optional[Path], require_covmap: bool = False) -> None:
+        if p is None or not p.is_file():
+            return
+        rp = str(p.resolve())
+        if rp in seen:
+            return
+        if require_covmap and not _macho_has_llvm_covmap(p):
+            return
+        seen.add(rp)
+        resolved.append(p.resolve())
+
+    raw_inputs: list[str | Path] = [binary_path, *(extra_binaries or [])]
+    for item in raw_inputs:
+        for tok in (str(item).split(",") if isinstance(item, str) and "," in item else [item]):
+            s_tok = str(tok).strip()
+            if not s_tok:
+                continue
+            _add(_resolve_bundle_executable(Path(s_tok)), require_covmap=False)
+
+    if auto_discover and resolved:
+        primary = resolved[0]
+        # Walk up to locate enclosing `.app` / `.framework` and its `Build/Products/<Config>-*` parent
+        bundle_dir = primary.parent if primary.parent.suffix in (".app", ".framework") else None
+        products_dir = bundle_dir.parent if bundle_dir is not None else primary.parent
+        # 1) Embedded frameworks inside `<App>.app/Frameworks/*.framework`
+        if bundle_dir is not None and bundle_dir.suffix == ".app":
+            fw_root = bundle_dir / "Frameworks"
+            if fw_root.is_dir():
+                for fw in sorted(fw_root.glob("*.framework")):
+                    _add(_resolve_bundle_executable(fw), require_covmap=True)
+        # 2) Sibling `.app` and `.framework` products built alongside primary (e.g. `AdMasterSDK.framework` + `SampleZzDemoApp.app`)
+        if products_dir.is_dir():
+            for sib in sorted([*products_dir.glob("*.app"), *products_dir.glob("*.framework")]):
+                _add(_resolve_bundle_executable(sib), require_covmap=True)
+                if sib.suffix == ".app" and (sib / "Frameworks").is_dir():
+                    for fw in sorted((sib / "Frameworks").glob("*.framework")):
+                        _add(_resolve_bundle_executable(fw), require_covmap=True)
+
+    return resolved
 
 
 @dataclasses.dataclass
@@ -409,41 +512,56 @@ def convert_llvm_profraw_to_lcov(
     profraw_path: str | Path,
     binary_path: str | Path,
     lcov_out: str | Path,
+    *,
+    extra_binaries: Optional[list[str | Path]] = None,
+    auto_discover_binaries: bool = True,
 ) -> dict[str, Any]:
-    """Symbolize iOS LLVM `.profraw` into LCOV via `xcrun llvm-profdata` + `llvm-cov`."""
+    """Symbolize iOS LLVM `.profraw` into LCOV via `xcrun llvm-profdata` + `llvm-cov` (multi-binary aware)."""
     xcrun = shutil.which("xcrun")
     if not xcrun:
         return {"ok": False, "error": "xcrun_not_found"}
 
     profraw = Path(profraw_path).expanduser().resolve()
-    binary = Path(binary_path).expanduser().resolve()
+    binaries = resolve_ios_coverage_binaries(
+        binary_path,
+        extra_binaries=extra_binaries,
+        auto_discover=auto_discover_binaries,
+    )
+    if not binaries:
+        fallback_bin = Path(binary_path).expanduser().resolve()
+        binaries = [fallback_bin]
     out = Path(lcov_out).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="pp_llvm_cov_") as tmp:
-        profdata = Path(tmp) / "merged.profdata"
-        p1 = subprocess.run(
-            [xcrun, "llvm-profdata", "merge", "-sparse", str(profraw), "-o", str(profdata)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            stdin=subprocess.DEVNULL,
-        )
-        if p1.returncode != 0 or not profdata.is_file():
-            return {
-                "ok": False,
-                "error": "llvm_profdata_merge_failed",
-                "stderr": (p1.stderr or p1.stdout).strip()[:1000],
-            }
+        if profraw.suffix == ".profdata":
+            profdata = profraw
+        else:
+            profdata = Path(tmp) / "merged.profdata"
+            p1 = subprocess.run(
+                [xcrun, "llvm-profdata", "merge", "-sparse", str(profraw), "-o", str(profdata)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
+            )
+            if p1.returncode != 0 or not profdata.is_file():
+                return {
+                    "ok": False,
+                    "error": "llvm_profdata_merge_failed",
+                    "stderr": (p1.stderr or p1.stdout).strip()[:1000],
+                }
+        export_cmd = [
+            xcrun,
+            "llvm-cov",
+            "export",
+            "-format=lcov",
+            f"-instr-profile={profdata}",
+            str(binaries[0]),
+            *[f"--object={b}" for b in binaries[1:]],
+        ]
         p2 = subprocess.run(
-            [
-                xcrun,
-                "llvm-cov",
-                "export",
-                "-format=lcov",
-                f"-instr-profile={profdata}",
-                str(binary),
-            ],
+            export_cmd,
             capture_output=True,
             text=True,
             timeout=120,
@@ -456,7 +574,7 @@ def convert_llvm_profraw_to_lcov(
                 "stderr": (p2.stderr or p2.stdout).strip()[:1000],
             }
         out.write_text(p2.stdout, encoding="utf-8")
-    return {"ok": True, "lcov_path": str(out)}
+    return {"ok": True, "lcov_path": str(out), "binaries": [str(b) for b in binaries]}
 
 
 def _norm_path(p: str) -> str:
@@ -552,7 +670,7 @@ def parse_jacoco_xml(source: str | Path) -> dict[str, FileCoverage]:
 
 
 def is_executable_source_line(line: str, ext: str = "") -> bool:
-    """Return True if a source line looks like executable code (not comment/blank/brace)."""
+    """Return True if a source line looks like executable code (not comment/blank/brace/declaration)."""
     s = line.strip()
     if not s:
         return False
@@ -563,7 +681,74 @@ def is_executable_source_line(line: str, ext: str = "") -> bool:
     for prefix in _NON_EXEC_PREFIXES:
         if s.startswith(prefix):
             return False
+    no_comment = line.split("//", 1)[0].strip()
+    if _COMPILE_TIME_CONST_RE.match(no_comment):
+        return False
+    # Objective-C / C prototype declarations ending with `;` without `{`
+    if re.match(r"^[-+]\s*\([^)]+\)[^\{]*;\s*$", no_comment):
+        return False
     return True
+
+
+def _collect_non_executable_decl_lines(source_lines: list[str], ext: str) -> set[int]:
+    """Identify declaration-only lines (ObjC `@interface`/`@protocol` blocks, Java/Kotlin `interface` signatures, headers)."""
+    non_exec: set[int] = set()
+    low_ext = ext.lower()
+    in_objc_decl = False
+    in_java_interface = False
+    java_brace_depth = 0
+    hdr_brace_depth = 0
+    in_hdr_type_block = False
+
+    for idx, raw in enumerate(source_lines, start=1):
+        clean = raw.split("//", 1)[0].strip()
+        if not clean:
+            continue
+        if low_ext in (".m", ".mm", ".h", ".hpp"):
+            if clean.startswith(("@interface", "@protocol")):
+                non_exec.add(idx)
+                # Semicolon-terminated forward `@protocol Foo;` has no `@end`
+                if "@end" not in clean and not clean.endswith(";"):
+                    in_objc_decl = True
+                continue
+            if in_objc_decl:
+                non_exec.add(idx)
+                if clean.startswith("@end") or "@end" in clean:
+                    in_objc_decl = False
+                continue
+            if low_ext in (".h", ".hpp"):
+                prev_hdr = hdr_brace_depth
+                if prev_hdr == 0 and re.match(r"^(?:typedef\b|enum\b|struct\b|NS_ENUM\b|NS_OPTIONS\b)", clean):
+                    in_hdr_type_block = ("{" in clean) and ((clean.count("{") - clean.count("}")) > 0)
+                    hdr_brace_depth += clean.count("{") - clean.count("}")
+                    non_exec.add(idx)
+                    continue
+                hdr_brace_depth = max(0, hdr_brace_depth + clean.count("{") - clean.count("}"))
+                if in_hdr_type_block:
+                    non_exec.add(idx)
+                    if hdr_brace_depth == 0:
+                        in_hdr_type_block = False
+                    continue
+                # Top-level prototypes / externs / typedefs without `{` in headers have zero instructions
+                if prev_hdr == 0 and "{" not in clean:
+                    non_exec.add(idx)
+                    continue
+        elif low_ext in (".java", ".kt"):
+            if not in_java_interface and re.search(r"\binterface\s+[A-Za-z0-9_]+", clean) and not re.search(r"\bclass\s+", clean):
+                java_brace_depth = clean.count("{") - clean.count("}")
+                in_java_interface = java_brace_depth > 0
+                non_exec.add(idx)
+                continue
+            if in_java_interface:
+                prev_depth = java_brace_depth
+                java_brace_depth += clean.count("{") - clean.count("}")
+                is_kt_expr_body = low_ext == ".kt" and "=" in clean and bool(re.search(r"\b(?:fun|get|set)\b", clean))
+                # At interface top-level (`depth <= 1`) without `{` or Kotlin `= expr`, lines are pure signatures/constants
+                if prev_depth <= 1 and "{" not in clean and not is_kt_expr_body:
+                    non_exec.add(idx)
+                if java_brace_depth <= 0:
+                    in_java_interface = False
+    return non_exec
 
 
 def find_enclosing_context(source_lines: list[str], target_line: int, max_lookback: int = 35) -> str:
@@ -589,11 +774,14 @@ def extract_diff_changed_lines(
     *,
     base_ref: str = "HEAD",
     diff_text: Optional[str] = None,
-    include_untracked: bool = False,
+    include_untracked: Optional[bool] = None,
+    exclude_tests: bool = True,
 ) -> dict[str, set[int]]:
     """Extract added/modified line numbers per repo-relative path from `git diff -U0`."""
     cwd_path = Path(repo_path).expanduser().resolve()
     cwd = str(cwd_path)
+    # Default `include_untracked=True` when diffing a live working tree (`diff_text is None`), `False` for synthetic strings
+    eff_untracked = (diff_text is None) if include_untracked is None else bool(include_untracked)
     if diff_text is None:
         proc = subprocess.run(
             ["git", "diff", "-U0", base_ref],
@@ -612,8 +800,12 @@ def extract_diff_changed_lines(
     cur_file: Optional[str] = None
     for line in diff_text.splitlines():
         if line.startswith("+++ b/"):
-            cur_file = _norm_path(line[6:].strip())
-            changed.setdefault(cur_file, set())
+            cand_file = _norm_path(line[6:].strip())
+            if exclude_tests and is_test_source_path(cand_file):
+                cur_file = None
+            else:
+                cur_file = cand_file
+                changed.setdefault(cur_file, set())
         elif line.startswith("+++ /dev/null"):
             cur_file = None
         elif line.startswith("@@ ") and cur_file is not None:
@@ -627,7 +819,7 @@ def extract_diff_changed_lines(
             for ln in range(start, start + count):
                 changed[cur_file].add(ln)
 
-    if include_untracked:
+    if eff_untracked:
         u_proc = subprocess.run(
             ["git", "ls-files", "--others", "--exclude-standard"],
             cwd=cwd,
@@ -637,10 +829,24 @@ def extract_diff_changed_lines(
             stdin=subprocess.DEVNULL,
         )
         if u_proc.returncode == 0:
-            skip_prefixes = (".venv/", "build/", "DerivedData/", "Pods/", "node_modules/", ".gradle/")
+            skip_prefixes = (
+                ".venv/",
+                "build/",
+                "DerivedData/",
+                "Pods/",
+                "node_modules/",
+                ".gradle/",
+                ".recordings/",
+                "docs/",
+                "sandbox/",
+                "qa/",
+                "fastlane/",
+            )
             for raw_rel in u_proc.stdout.splitlines():
                 rel = _norm_path(raw_rel.strip())
                 if not rel or any(rel.startswith(sp) or f"/{sp}" in rel for sp in skip_prefixes):
+                    continue
+                if exclude_tests and is_test_source_path(rel):
                     continue
                 if Path(rel).suffix.lower() not in _CODE_EXTENSIONS:
                     continue
@@ -690,7 +896,8 @@ def compute_diff_coverage(
     diff_text: Optional[str] = None,
     changed_lines: Optional[dict[str, set[int]]] = None,
     file_contents: Optional[dict[str, list[str]]] = None,
-    include_untracked: bool = False,
+    include_untracked: Optional[bool] = None,
+    exclude_tests: bool = True,
     trust_symbolizer_lines: bool = False,
     save_lcov_out: Optional[str | Path] = None,
     save_xml_out: Optional[str | Path] = None,
@@ -699,16 +906,20 @@ def compute_diff_coverage(
     repo_root = Path(repo_path).expanduser().resolve()
     e2e_map = e2e_coverage or {}
     unit_map = unit_coverage or {}
-    diff_map = (
-        changed_lines
-        if changed_lines is not None
-        else extract_diff_changed_lines(
+    if changed_lines is not None:
+        diff_map = {
+            k: v
+            for k, v in changed_lines.items()
+            if not (exclude_tests and is_test_source_path(k))
+        }
+    else:
+        diff_map = extract_diff_changed_lines(
             repo_root,
             base_ref=base_ref,
             diff_text=diff_text,
             include_untracked=include_untracked,
+            exclude_tests=exclude_tests,
         )
-    )
 
     total_exec = 0
     e2e_hit_total = 0
@@ -742,8 +953,9 @@ def compute_diff_coverage(
         unit_fc = _match_file_coverage(rel_path, unit_map)
 
         # Pure declaration C/ObjC headers without inline bodies have no runtime instructions
-        if trust_symbolizer_lines and ext == ".h" and e2e_fc is None and unit_fc is None:
+        if trust_symbolizer_lines and ext in (".h", ".hpp") and e2e_fc is None and unit_fc is None:
             continue
+        decl_only_lines = _collect_non_executable_decl_lines(src_lines, ext)
 
         file_exec = 0
         file_e2e_hit = 0
@@ -753,18 +965,26 @@ def compute_diff_coverage(
 
         for ln in lines_changed:
             code_text = src_lines[ln - 1] if 1 <= ln <= len(src_lines) else ""
+            no_comment_stmt = code_text.split("//", 1)[0].strip()
             e2e_known = e2e_fc is not None and ln in e2e_fc.lines
             unit_known = unit_fc is not None and ln in unit_fc.lines
             e2e_hits = e2e_fc.lines.get(ln, 0) if e2e_fc else 0
             unit_hits = unit_fc.lines.get(ln, 0) if unit_fc else 0
 
-            if trust_symbolizer_lines and (e2e_fc is not None or unit_fc is not None):
+            if ln in decl_only_lines and not (e2e_known or unit_known):
+                executable = False
+            elif trust_symbolizer_lines and (e2e_fc is not None or unit_fc is not None):
                 if e2e_known or unit_known:
                     executable = True
-                elif _METHOD_DECL_RE.match(code_text):
+                elif (
+                    _METHOD_DECL_RE.match(code_text)
+                    and not (no_comment_stmt.endswith(";") and "{" not in no_comment_stmt)
+                ):
                     # JVM/Clang often attach entry counter to the first body statement rather than signature line
                     entry_ln = None
                     for probe_ln in range(ln + 1, ln + 6):
+                        if probe_ln in decl_only_lines:
+                            break
                         if (e2e_fc and probe_ln in e2e_fc.lines) or (unit_fc and probe_ln in unit_fc.lines):
                             entry_ln = probe_ln
                             break
@@ -1064,12 +1284,14 @@ def collect_diff_coverage(
     class_dirs: Optional[list[str | Path]] = None,
     source_dirs: Optional[list[str | Path]] = None,
     binary_path: Optional[str | Path] = None,
+    extra_binaries: Optional[list[str | Path]] = None,
     jacococli_jar: Optional[str] = None,
     out_html: Optional[str | Path] = None,
     out_json: Optional[str | Path] = None,
     run_dir: Optional[str | Path] = None,
-    include_untracked: bool = False,
-    trust_symbolizer_lines: bool = False,
+    include_untracked: Optional[bool] = None,
+    exclude_tests: bool = True,
+    trust_symbolizer_lines: bool = True,
     save_lcov_out: Optional[str | Path] = None,
     save_xml_out: Optional[str | Path] = None,
 ) -> dict[str, Any]:
@@ -1128,6 +1350,7 @@ def collect_diff_coverage(
                 profraw_file,
                 binary_path=binary_path,
                 lcov_out=tmp_dir / "e2e.lcov",
+                extra_binaries=extra_binaries,
             )
             if not conv.get("ok"):
                 return {"ok": False, "stage": "symbolize_llvm", **conv}
@@ -1161,6 +1384,7 @@ def collect_diff_coverage(
             unit_coverage=unit_cov,
             base_ref=base_ref,
             include_untracked=include_untracked,
+            exclude_tests=exclude_tests,
             trust_symbolizer_lines=trust_symbolizer_lines,
         )
     except Exception as exc:

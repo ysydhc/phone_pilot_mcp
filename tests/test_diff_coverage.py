@@ -310,3 +310,185 @@ def test_cli_collect_and_html_report_4in1_integration(tmp_path: Path):
     assert "增量代码覆盖率" in content
     assert "Calculator.java" in content
     assert "真机增量代码覆盖率" in content
+
+
+def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untracked(tmp_path: Path):
+    """Verify the 4 accuracy fixes: exclude test files, skip non-executable decls, include untracked prod files, and auto-discover iOS binaries."""
+    from phone_pilot.core.diff_coverage import (
+        is_test_source_path,
+        resolve_ios_coverage_binaries,
+    )
+
+    assert is_test_source_path("xadsdk_lib_sdk/src/test/java/cc/demo/AdMBannerViewTest.java") is True
+    assert is_test_source_path("Tests/ADMBannerHtmlRendererTests.m") is True
+    assert is_test_source_path("test/test_api/src/main/java/cc/demo/CloudConfigRegistry.java") is True
+    assert is_test_source_path("xadsdk_lib_sdk/src/main/java/cc/demo/AdMBannerView.java") is False
+
+    # Build a git repo with tracked prod + tracked test + header + Java interface + untracked new prod + untracked new test
+    repo = tmp_path / "sdk_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo, check=True)
+
+    prod_m = repo / "SDK/Core/ADMBannerRequestInfo.m"
+    prod_h = repo / "SDK/Core/ADMBannerRequestInfo.h"
+    java_iface = repo / "SDK/Api/IAdRequestParam.java"
+    old_test = repo / "Tests/ADMBannerTests.m"
+    for p in (prod_m, prod_h, java_iface, old_test):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    prod_m.write_text("// base\n", encoding="utf-8")
+    prod_h.write_text("// base h\n", encoding="utf-8")
+    java_iface.write_text("public interface IAdRequestParam {}\n", encoding="utf-8")
+    old_test.write_text("// base test\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # 1) Modify tracked `.m` (including an internal `@interface` forward decl + `NSString *const` constant + real logic)
+    prod_m.write_text(
+        "@interface ADMAdRequestInfo (Forward)\n"
+        "- (NSDictionary *)getAdUnitProperty;\n"
+        "@end\n"
+        "NSString *const kADMKeySupportWeb = @\"support_web\";\n"
+        "@implementation ADMBannerRequestInfo\n"
+        "- (int)computeFlag:(BOOL)on {\n"
+        "    if (on) {\n"
+        "        return 1;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n"
+        "@end\n",
+        encoding="utf-8",
+    )
+    # 2) Modify pure declaration `.h` header and Java `interface` + `static final` constants
+    prod_h.write_text(
+        "@interface ADMBannerRequestInfo : NSObject\n"
+        "- (BOOL)isHtmlCreative;\n"
+        "- (instancetype)initWithWidth:(int)w\n"
+        "                       height:(int)h;\n"
+        "@end\n",
+        encoding="utf-8",
+    )
+    java_iface.write_text(
+        "public interface IAdRequestParam {\n"
+        "    public static final String SUPPORT_WEB = \"support_web\";\n"
+        "    int getLogicalWidthDp();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # 3) Modify tracked test file AND add untracked new test file (both MUST be excluded!)
+    old_test.write_text("void testSomething() { assert(1 == 1); }\n", encoding="utf-8")
+    new_test = repo / "src/test/java/cc/demo/NewRendererTest.java"
+    new_test.parent.mkdir(parents=True, exist_ok=True)
+    new_test.write_text("public class NewRendererTest { void t() { int a = 1; } }\n", encoding="utf-8")
+
+    # 4) Add brand-new untracked production file (MUST be included automatically when diffing working tree!)
+    new_prod = repo / "SDK/Renderer/ADMBannerHtmlRenderer.m"
+    new_prod.parent.mkdir(parents=True, exist_ok=True)
+    new_prod.write_text(
+        "@implementation ADMBannerHtmlRenderer\n"
+        "- (void)mount {\n"
+        "    int x = 42;\n"
+        "}\n"
+        "@end\n",
+        encoding="utf-8",
+    )
+
+    lcov_txt = (
+        "TN:\n"
+        "SF:SDK/Core/ADMBannerRequestInfo.m\n"
+        "DA:7,5\n"
+        "DA:8,5\n"
+        "DA:10,0\n"
+        "end_of_record\n"
+        "TN:\n"
+        "SF:SDK/Renderer/ADMBannerHtmlRenderer.m\n"
+        "DA:3,2\n"
+        "end_of_record\n"
+    )
+    lcov_p = tmp_path / "merged.lcov"
+    lcov_p.write_text(lcov_txt, encoding="utf-8")
+    json_out = tmp_path / "clean_cov.json"
+    rc = cli_main(
+        [
+            "cov",
+            "collect",
+            "--platform",
+            "ios",
+            "--repo",
+            str(repo),
+            "--base",
+            "HEAD",
+            "--lcov-file",
+            str(lcov_p),
+            "--json-out",
+            str(json_out),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads(json_out.read_text(encoding="utf-8"))
+    reported_files = {f["file"] for f in rep["files"]}
+    # Only the 2 real production implementation files appear; tests, `.h`, and pure Java interface are all excluded!
+    assert reported_files == {"SDK/Core/ADMBannerRequestInfo.m", "SDK/Renderer/ADMBannerHtmlRenderer.m"}
+    # Only L10 (`return 0;`) in `ADMBannerRequestInfo.m` is uncovered; L2 forward decl & L4 `NSString *const` are NOT false red lines!
+    assert rep["summary"]["uncovered_line_count"] == 1
+    assert rep["uncovered_hunks"][0]["file"] == "SDK/Core/ADMBannerRequestInfo.m"
+    assert rep["uncovered_hunks"][0]["lines"] == [10]
+
+    # 5) Verify `resolve_ios_coverage_binaries` auto-discovers instrumented sibling `.app` + `.framework` and skips uninstrumented pods
+    prod_dir = tmp_path / "Build" / "Products" / "Debug-iphonesimulator"
+    sdk_fw = prod_dir / "AdMasterSDK.framework" / "AdMasterSDK"
+    demo_app = prod_dir / "SampleZzDemoApp.app" / "SampleZzDemoApp"
+    third_party_fw = prod_dir / "SampleZzDemoApp.app" / "Frameworks" / "ThirdPartyAds.framework" / "ThirdPartyAds"
+    for b in (sdk_fw, demo_app, third_party_fw):
+        b.parent.mkdir(parents=True, exist_ok=True)
+    sdk_fw.write_bytes(b"\xcf\xfa\xed\xfe__llvm_covmap_sdk")
+    demo_app.write_bytes(b"\xcf\xfa\xed\xfe__llvm_covmap_demo")
+    third_party_fw.write_bytes(b"\xcf\xfa\xed\xfe_plain_closed_source_binary")
+
+    bins = resolve_ios_coverage_binaries(sdk_fw.parent)
+    assert bins == [sdk_fw.resolve(), demo_app.resolve()]
+
+    # 6) Verify edge cases: `@protocol Foo;`, runtime static initializer, Kotlin interface `= expr`, inline `.h`, 1-line interface
+    edge_rep = compute_diff_coverage(
+        repo_path=tmp_path,
+        changed_lines={
+            "SDK/ForwardProto.m": {1, 2, 3, 4},
+            "SDK/RuntimeInit.java": {1, 2, 3, 4, 5},
+            "SDK/KtIface.kt": {1, 2, 3},
+            "SDK/InlineMath.h": {1, 2, 3, 4},
+        },
+        file_contents={
+            "SDK/ForwardProto.m": [
+                "@protocol ADMDelegate;",
+                "@implementation ADMWorker",
+                "- (int)work { return 7; }",
+                "@end",
+            ],
+            "SDK/RuntimeInit.java": [
+                "public class RuntimeInit {",
+                "    interface Listener { void call(); }",
+                "    public static final int CONST_VAL = 10;",
+                "    public static int dynamicVal = readConfig();",
+                "}",
+            ],
+            "SDK/KtIface.kt": [
+                "interface KtIface {",
+                "    fun abstractOp(): Int",
+                "    fun defaultOp(): Int = computeDefault()",
+                "}",
+            ],
+            "SDK/InlineMath.h": [
+                "int declaredOnly(int x);",
+                "static inline int clampPos(int x) {",
+                "    return x > 0 ? x : 0;",
+                "}",
+            ],
+        },
+        trust_symbolizer_lines=False,
+    )
+    uncov_by_file = {f["file"]: f["uncovered_lines"] for f in edge_rep["files"]}
+    assert uncov_by_file["SDK/ForwardProto.m"] == [3]
+    assert uncov_by_file["SDK/RuntimeInit.java"] == [1, 4]
+    assert uncov_by_file["SDK/KtIface.kt"] == [3]
+    assert uncov_by_file["SDK/InlineMath.h"] == [2, 3]
