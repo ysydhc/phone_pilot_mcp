@@ -64,7 +64,7 @@ def _phone_start_logcat_sync(
 
         with _state_lock:
             _logcat_state[resolved_serial] = output_path
-            _logcat_driver_cache[resolved_serial] = driver
+            _logcat_driver_cache[resolved_serial] = (output_path, driver)
         try:
             import json
             import os
@@ -152,7 +152,13 @@ def _phone_stop_logcat_sync(
     try:
         plat = resolved_platform or "android"
         with _state_lock:
-            cached_drv = _logcat_driver_cache.get(resolved_serial)
+            cached_entry = _logcat_driver_cache.get(resolved_serial)
+        cached_drv = None
+        if isinstance(cached_entry, tuple) and len(cached_entry) == 2:
+            if cached_entry[0] == path:
+                cached_drv = cached_entry[1]
+        elif cached_entry is not None:
+            cached_drv = cached_entry
         driver = cached_drv or get_driver(resolved_serial, plat)
         result = driver.stop_log_capture(path)
         result["device_serial"] = resolved_serial

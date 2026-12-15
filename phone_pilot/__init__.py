@@ -30,7 +30,7 @@ Usage:
     # Start: phone-pilot-mcp
 """
 
-__version__ = "0.18.2"
+__version__ = "0.18.3"
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "DeviceSkills": ("phone_pilot.core.skills", "DeviceSkills"),

@@ -492,3 +492,51 @@ def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untr
     assert uncov_by_file["SDK/RuntimeInit.java"] == [1, 4]
     assert uncov_by_file["SDK/KtIface.kt"] == [3]
     assert uncov_by_file["SDK/InlineMath.h"] == [2, 3]
+
+
+def test_render_diff_coverage_html_default_closed_hunks_and_uncov_context_filter(tmp_path: Path):
+    """Verify UI enhancements: closed-by-default hunks summary, collapsible files, ±3 context filter, and tall pane."""
+    src_lines = [f"    int line_{i} = {i};" for i in range(1, 21)]
+    src_lines[0] = "    private int mClickCount;"  # uninitialized field -> non-executable
+    e2e_lcov = parse_lcov(
+        "TN:\nSF:SDK/BigService.java\n"
+        + "".join(f"DA:{i},3\n" for i in range(2, 21) if i != 12)
+        + "DA:12,0\nend_of_record\n"
+    )
+    rep = compute_diff_coverage(
+        repo_path=tmp_path,
+        e2e_coverage=e2e_lcov,
+        changed_lines={"SDK/BigService.java": set(range(1, 21))},
+        file_contents={"SDK/BigService.java": src_lines},
+    )
+    assert rep["summary"]["uncovered_line_count"] == 1
+    html_txt = render_diff_coverage_html(rep)
+    # 1) Hunks summary is closed by default (`<details class="hunks-card">` without `open`)
+    assert '<details class="hunks-card">' in html_txt
+    assert '<details class="hunks-card" open' not in html_txt
+    # 2) File cards are collapsible `<details class="file-card"` and support `mode-uncov-ctx` + ±3 context rows
+    assert '<details class="file-card"' in html_txt
+    assert "setDiffLineMode('uncov-ctx')" in html_txt
+    assert "row-fold-sep" in html_txt
+    assert 'id="fcard-0-L9" data-near-uncov="1"' in html_txt
+    assert 'id="fcard-0-L15" data-near-uncov="1"' in html_txt
+    assert 'id="fcard-0-L3" data-near-uncov="0"' in html_txt
+    # 3) Tall resizable code scroll pane (`max-height:780px` + `cycleCodePaneHeight`)
+    assert "max-height:780px" in html_txt
+    assert "cycleCodePaneHeight()" in html_txt
+
+    # 4) Sparse diff ({1, 10, 20}, only L10 uncovered): L7..L13 hydrated & near=1, L1 and L20 remain near=0
+    sparse_cov = parse_lcov("TN:\nSF:SDK/BigService.java\nDA:2,1\nDA:10,0\nDA:20,1\nend_of_record\n")
+    sparse_rep = compute_diff_coverage(
+        repo_path=tmp_path,
+        e2e_coverage=sparse_cov,
+        changed_lines={"SDK/BigService.java": {2, 10, 20}},
+        file_contents={"SDK/BigService.java": src_lines},
+    )
+    sparse_html = render_diff_coverage_html(sparse_rep)
+    assert 'id="fcard-0-L7" data-near-uncov="1"' in sparse_html
+    assert 'id="fcard-0-L13" data-near-uncov="1"' in sparse_html
+    assert 'id="fcard-0-L2" data-near-uncov="0"' in sparse_html
+    assert 'id="fcard-0-L20" data-near-uncov="0"' in sparse_html
+
+

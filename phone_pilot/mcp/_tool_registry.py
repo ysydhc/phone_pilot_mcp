@@ -48,6 +48,8 @@ CORE_TOOLS: frozenset[str] = frozenset(
         "phone_smart_find",
         # Script execution
         "phone_run_script",
+        # Diff code coverage
+        "phone_collect_diff_coverage",
         # Meta-tool (self)
         "phone_discover_tools",
     }

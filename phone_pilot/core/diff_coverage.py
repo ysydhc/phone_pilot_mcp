@@ -682,7 +682,16 @@ def is_executable_source_line(line: str, ext: str = "") -> bool:
         if s.startswith(prefix):
             return False
     no_comment = line.split("//", 1)[0].strip()
+    if re.match(r"^\}?\s*else\s*\{\s*$", no_comment):
+        return False
     if _COMPILE_TIME_CONST_RE.match(no_comment):
+        return False
+    # Uninitialized Java/C++ member field declaration (e.g. `private int mClickCount;`)
+    if re.match(
+        r"^(?:public|private|protected)\s+(?:(?:static|final|volatile|transient)\s+)*"
+        r"[A-Za-z0-9_<>,.?\[\]]+\s+[A-Za-z0-9_]+\s*;\s*$",
+        no_comment,
+    ):
         return False
     # Objective-C / C prototype declarations ending with `;` without `{`
     if re.match(r"^[-+]\s*\([^)]+\)[^\{]*;\s*$", no_comment):
@@ -1049,6 +1058,24 @@ def compute_diff_coverage(
         if file_exec == 0:
             continue
 
+        # Hydrate ±3 unchanged surrounding source lines around uncovered lines as `non_executable` context
+        if uncovered_lines_in_file and src_lines:
+            seen_lns = {int(it["line"]) for it in line_items}
+            for u_ln in uncovered_lines_in_file:
+                for ctx_ln in range(max(1, u_ln - 3), min(len(src_lines), u_ln + 3) + 1):
+                    if ctx_ln not in seen_lns:
+                        seen_lns.add(ctx_ln)
+                        line_items.append(
+                            {
+                                "line": ctx_ln,
+                                "status": "non_executable",
+                                "e2e_hits": 0,
+                                "unit_hits": 0,
+                                "code": src_lines[ctx_ln - 1],
+                            }
+                        )
+            line_items.sort(key=lambda x: int(x["line"]))
+
         # Group contiguous uncovered lines into actionable hunks for AI agents
         if uncovered_lines_in_file:
             group: list[int] = [uncovered_lines_in_file[0]]
@@ -1127,8 +1154,9 @@ def render_diff_coverage_html(
     report: dict[str, Any],
     *,
     title: str = "PhonePilot Diff Code Coverage Report",
+    context_radius: int = 3,
 ) -> str:
-    """Render a self-contained offline HTML report with 3-color line highlighting."""
+    """Render a self-contained offline HTML report with collapsible files, context filter, and tall code panes."""
     s = report.get("summary") or {}
     e2e_pct = s.get("e2e_diff_pct", 0.0)
     merged_pct = s.get("merged_diff_pct", 0.0)
@@ -1137,15 +1165,49 @@ def render_diff_coverage_html(
     merged_cov = s.get("merged_covered_lines", 0)
     uncovered_cnt = s.get("uncovered_line_count", 0)
 
+    files_list = list(report.get("files") or [])
+    file_id_by_path: dict[str, str] = {}
+    uncov_file_cnt = 0
     file_sections: list[str] = []
-    for fobj in report.get("files") or []:
+
+    for f_idx, fobj in enumerate(files_list):
+        fpath = str(fobj.get("file", ""))
+        fid = f"fcard-{f_idx}"
+        file_id_by_path[fpath] = fid
+        line_items = list(fobj.get("lines") or [])
+        uncov_lns = [
+            int(it.get("line", 0)) for it in line_items if it.get("status") == "uncovered"
+        ]
+        has_uncov = len(uncov_lns) > 0
+        if has_uncov:
+            uncov_file_cnt += 1
+
+        near_line_set = {
+            u_ln + d
+            for u_ln in uncov_lns
+            for d in range(-context_radius, context_radius + 1)
+        }
+        near_flags = [int(it.get("line", 0)) in near_line_set for it in line_items]
+
         rows: list[str] = []
-        for item in fobj.get("lines") or []:
+        folded_run = 0
+        for i, item in enumerate(line_items):
             st = item.get("status", "non_executable")
             ln = item.get("line", 0)
             code = _html.escape(item.get("code", ""))
             eh = item.get("e2e_hits", 0)
             uh = item.get("unit_hits", 0)
+            is_near = near_flags[i]
+            if not is_near:
+                folded_run += 1
+            elif folded_run > 0:
+                rows.append(
+                    f'<tr class="row-fold-sep" onclick="expandFileAllLines(\'{fid}\')">'
+                    f'<td colspan="3">⋯ 已折叠 {folded_run} 行已覆盖/声明代码（点击展开此文件全部代码行） ⋯</td>'
+                    f"</tr>"
+                )
+                folded_run = 0
+
             if st == "e2e":
                 badge = f'<span class="tag tag-e2e">🟢 真机 {eh}x</span>'
             elif st == "unit_only":
@@ -1154,22 +1216,39 @@ def render_diff_coverage_html(
                 badge = '<span class="tag tag-miss">🔴 未覆盖 0x</span>'
             else:
                 badge = '<span class="tag tag-skip">⚪ 非执行行</span>'
+            near_attr = "1" if is_near else "0"
             rows.append(
-                f'<tr class="row-{st}">'
+                f'<tr class="row-{st} src-row" id="{fid}-L{ln}" data-near-uncov="{near_attr}">'
                 f'<td class="ln">L{ln}</td>'
                 f'<td class="st">{badge}</td>'
                 f'<td class="cd"><pre>{code}</pre></td>'
                 f"</tr>"
             )
+        if folded_run > 0 and has_uncov:
+            rows.append(
+                f'<tr class="row-fold-sep" onclick="expandFileAllLines(\'{fid}\')">'
+                f'<td colspan="3">⋯ 尾部已折叠 {folded_run} 行已覆盖/声明代码（点击展开此文件全部代码行） ⋯</td>'
+                f"</tr>"
+            )
+
+        uncov_n = len(uncov_lns)
+        open_attr = " open" if (has_uncov or uncovered_cnt == 0) else ""
+        uncov_pill = (
+            f'<span class="tag tag-miss" style="margin-left:8px;">未覆盖 {uncov_n} 行</span>'
+            if has_uncov
+            else '<span class="tag tag-e2e" style="margin-left:8px;">全部覆盖</span>'
+        )
         file_sections.append(
             f"""
-            <section class="file-card">
-              <div class="file-hd">
-                <span class="file-name">{_html.escape(fobj.get("file", ""))}</span>
-                <span class="file-stat">真机 {fobj.get("e2e_pct", 0)}% ({fobj.get("e2e_covered_lines", 0)}/{fobj.get("executable_lines", 0)}) · 合并 {fobj.get("merged_pct", 0)}%</span>
+            <details class="file-card" id="{fid}" data-has-uncov="{"1" if has_uncov else "0"}"{open_attr}>
+              <summary class="file-hd">
+                <span class="file-name"><span class="caret">▸</span> {_html.escape(fpath)}</span>
+                <span class="file-stat">真机 {fobj.get("e2e_pct", 0)}% ({fobj.get("e2e_covered_lines", 0)}/{fobj.get("executable_lines", 0)}) · 合并 {fobj.get("merged_pct", 0)}%{uncov_pill}</span>
+              </summary>
+              <div class="code-scroll">
+                <table class="code-tbl"><tbody>{"".join(rows)}</tbody></table>
               </div>
-              <table class="code-tbl"><tbody>{"".join(rows)}</tbody></table>
-            </section>
+            </details>
             """
         )
 
@@ -1179,15 +1258,22 @@ def render_diff_coverage_html(
         h_items = []
         for h in hunks:
             enc = _html.escape(h.get("enclosing_if") or "（顶层/无外层分支）")
+            fid_ref = file_id_by_path.get(str(h.get("file", "")), "")
+            st_ln = int(h.get("start_line", 1))
             h_items.append(
-                f'<li><code>{_html.escape(h["file"])}:L{h["start_line"]}-L{h["end_line"]}</code> '
+                f'<li class="hunk-li" onclick="jumpToDiffFile(\'{fid_ref}\', {st_ln})">'
+                f'<code>{_html.escape(h["file"])}:L{st_ln}-L{h["end_line"]}</code> '
                 f'<span class="enc">外层上下文: {enc}</span></li>'
             )
+        # Closed by default (`<details>` without `open`) so dense hunk lists never flood the initial screen!
         hunks_html = (
-            '<section class="hunks-card">'
-            "<h3>🔴 未覆盖核心修改区间（供补充用例）</h3>"
+            '<details class="hunks-card">'
+            f'<summary class="hunks-sum">'
+            f'<span>🔴 未覆盖核心修改区间速览（共 {len(hunks)} 处 · 默认收起，点击按需展开）</span>'
+            f'<span class="hunks-hint">点击展开 / 收起 ▾</span>'
+            f"</summary>"
             f'<ul>{"".join(h_items)}</ul>'
-            "</section>"
+            "</details>"
         )
 
     tiers_html = ""
@@ -1210,6 +1296,22 @@ def render_diff_coverage_html(
             "</div>"
         )
 
+    toolbar_html = ""
+    if files_list:
+        toolbar_html = f"""
+        <div class="cov-toolbar">
+          <div class="tb-group">
+            <button type="button" class="tb-btn active" id="btnViewAll" onclick="setDiffLineMode('all')">全部代码行 ({len(files_list)} 文件)</button>
+            <button type="button" class="tb-btn" id="btnViewUncovCtx" onclick="setDiffLineMode('uncov-ctx')">🔍 只看未覆盖（保留前后 {context_radius} 行代码 · {uncov_file_cnt} 文件）</button>
+          </div>
+          <div class="tb-group">
+            <button type="button" class="tb-btn" onclick="toggleAllFileCards(true)">全部展开</button>
+            <button type="button" class="tb-btn" onclick="toggleAllFileCards(false)">全部收起</button>
+            <button type="button" class="tb-btn" id="btnPaneHeight" onclick="cycleCodePaneHeight()">↕ 视窗高度：高窗 (780px)</button>
+          </div>
+        </div>
+        """
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1217,37 +1319,64 @@ def render_diff_coverage_html(
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{_html.escape(title)}</title>
 <style>
-  :root {{ --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#e2e8f0; --muted:#94a3b8; }}
+  :root {{ --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#e2e8f0; --muted:#94a3b8; --accent:#3b82f6; }}
+  * {{ box-sizing:border-box; }}
   body {{ margin:0; padding:24px; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
-  .wrap {{ max-width:1180px; margin:0 auto; }}
-  .hero {{ display:flex; flex-wrap:wrap; gap:16px; margin-bottom:20px; }}
+  .wrap {{ max-width:1280px; margin:0 auto; }}
+  .hero {{ display:flex; flex-wrap:wrap; gap:16px; margin-bottom:18px; }}
   .kpi {{ flex:1 1 200px; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }}
   .kpi .lbl {{ font-size:12px; color:var(--muted); }}
   .kpi .val {{ font-size:28px; font-weight:700; margin-top:4px; }}
   .kpi .sub {{ font-size:12px; color:var(--muted); margin-top:4px; }}
   .val-e2e {{ color:#34d399; }} .val-merged {{ color:#60a5fa; }} .val-miss {{ color:#f87171; }}
-  .hunks-card {{ background:#2a171c; border:1px solid #7f1d1d; border-radius:12px; padding:14px 18px; margin-bottom:18px; }}
-  .hunks-card h3 {{ margin:0 0 8px; font-size:14px; color:#fca5a5; }}
-  .hunks-card ul {{ margin:0; padding-left:18px; font-size:13px; }}
+  .hunks-card {{ background:#2a171c; border:1px solid #7f1d1d; border-radius:12px; margin-bottom:16px; overflow:hidden; }}
+  .hunks-sum {{ padding:12px 16px; cursor:pointer; display:flex; justify-content:space-between; align-items:center; gap:12px; font-size:13.5px; font-weight:600; color:#fca5a5; list-style:none; user-select:none; }}
+  .hunks-sum::-webkit-details-marker {{ display:none; }}
+  .hunks-hint {{ font-size:12px; color:#cbd5e1; font-weight:500; white-space:nowrap; }}
+  .hunks-card ul {{ margin:0; padding:4px 18px 14px 32px; font-size:12.5px; border-top:1px solid rgba(248,113,113,0.22); max-height:360px; overflow-y:auto; }}
+  .hunk-li {{ padding:3px 0; cursor:pointer; }}
+  .hunk-li:hover code {{ color:#fff; text-decoration:underline; }}
   .hunks-card .enc {{ color:#cbd5e1; margin-left:8px; }}
+  .cov-toolbar {{ position:sticky; top:0; z-index:20; background:rgba(15,23,42,0.94); backdrop-filter:blur(8px); border:1px solid var(--border); border-radius:12px; padding:10px 14px; margin-bottom:16px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }}
+  .tb-group {{ display:flex; gap:8px; flex-wrap:wrap; align-items:center; }}
+  .tb-btn {{ background:#1e293b; color:#e2e8f0; border:1px solid #475569; border-radius:8px; padding:6px 12px; font-size:12.5px; font-weight:600; cursor:pointer; transition:all 0.15s; }}
+  .tb-btn:hover, .tb-btn.active {{ background:var(--accent); border-color:var(--accent); color:#fff; }}
   .file-card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; margin-bottom:16px; overflow:hidden; }}
-  .file-hd {{ display:flex; justify-content:space-between; padding:10px 14px; background:#0b1220; border-bottom:1px solid var(--border); font-size:13px; }}
-  .file-name {{ font-weight:600; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }}
-  .file-stat {{ color:var(--muted); }}
-  .code-tbl {{ width:100%; border-collapse:collapse; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }}
+  .file-hd {{ display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; padding:10px 14px; background:#0b1220; font-size:13px; cursor:pointer; list-style:none; user-select:none; }}
+  .file-hd::-webkit-details-marker {{ display:none; }}
+  .file-card[open] .file-hd {{ border-bottom:1px solid var(--border); }}
+  .caret {{ display:inline-block; transition:transform 0.15s; color:var(--muted); margin-right:4px; }}
+  .file-card[open] .caret {{ transform:rotate(90deg); }}
+  .file-name {{ font-weight:600; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; word-break:break-all; }}
+  .file-stat {{ color:var(--muted); font-size:12px; }}
+  .code-scroll {{ max-height:780px; min-height:220px; overflow:auto; resize:vertical; }}
+  body.pane-xl .code-scroll {{ max-height:1280px; }}
+  body.pane-full .code-scroll {{ max-height:none; resize:none; }}
+  .code-tbl {{ width:100%; border-collapse:collapse; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px; }}
   .code-tbl td {{ padding:3px 10px; border-bottom:1px solid #1e293b; vertical-align:top; }}
-  .code-tbl td.ln {{ width:54px; color:var(--muted); text-align:right; user-select:none; }}
+  .code-tbl td.ln {{ width:58px; color:var(--muted); text-align:right; user-select:none; }}
   .code-tbl td.st {{ width:150px; white-space:nowrap; }}
   .code-tbl pre {{ margin:0; white-space:pre-wrap; word-break:break-word; }}
   .row-e2e {{ background:rgba(16,185,129,0.12); }}
   .row-unit_only {{ background:rgba(59,130,246,0.12); }}
-  .row-uncovered {{ background:rgba(239,68,68,0.18); }}
-  .row-non_executable {{ opacity:0.6; }}
-  .tag {{ display:inline-block; padding:1px 6px; border-radius:999px; font-size:11px; }}
+  .row-uncovered {{ background:rgba(239,68,68,0.20); }}
+  .row-non_executable {{ opacity:0.65; }}
+  .row-fold-sep {{ display:none; background:#0b1220; color:#93c5fd; text-align:center; font-size:12px; cursor:pointer; }}
+  .row-fold-sep td {{ padding:6px 12px; border-top:1px dashed #334155; border-bottom:1px dashed #334155; }}
+  .row-fold-sep:hover {{ background:#172554; color:#fff; }}
+  body.mode-uncov-ctx .file-card[data-has-uncov="0"] {{ display:none; }}
+  body.mode-uncov-ctx .file-card:not(.show-all-lines) .src-row[data-near-uncov="0"] {{ display:none; }}
+  body.mode-uncov-ctx .file-card:not(.show-all-lines) .row-fold-sep {{ display:table-row; }}
+  .row-flash {{ outline:2px solid #60a5fa; background:rgba(59,130,246,0.35) !important; }}
+  .tag {{ display:inline-block; padding:1px 6px; border-radius:999px; font-size:12px; }}
   .tag-e2e {{ background:rgba(16,185,129,0.2); color:#6ee7b7; }}
   .tag-unit {{ background:rgba(59,130,246,0.2); color:#93c5fd; }}
   .tag-miss {{ background:rgba(239,68,68,0.25); color:#fca5a5; }}
   .tag-skip {{ color:var(--muted); }}
+  @media (max-width: 768px) {{
+    body {{ padding:12px; }}
+    .code-tbl td.st {{ width:112px; }}
+  }}
 </style>
 </head>
 <body>
@@ -1260,8 +1389,61 @@ def render_diff_coverage_html(
   </div>
   {tiers_html}
   {hunks_html}
+  {toolbar_html}
   {"".join(file_sections) or '<p style="color:#94a3b8;">当前 git diff 无改动可执行代码行。</p>'}
 </div>
+<script>
+  var __paneModeIdx = 0;
+  function setDiffLineMode(mode) {{
+    var isUncov = (mode === 'uncov-ctx');
+    document.body.classList.toggle('mode-uncov-ctx', isUncov);
+    document.querySelectorAll('.file-card.show-all-lines').forEach(function(el) {{
+      el.classList.remove('show-all-lines');
+    }});
+    var bAll = document.getElementById('btnViewAll');
+    var bUnc = document.getElementById('btnViewUncovCtx');
+    if (bAll && bUnc) {{
+      bAll.classList.toggle('active', !isUncov);
+      bUnc.classList.toggle('active', isUncov);
+    }}
+    if (isUncov) {{
+      document.querySelectorAll('.file-card[data-has-uncov="1"]').forEach(function(d) {{ d.open = true; }});
+    }}
+  }}
+  function expandFileAllLines(fid) {{
+    var el = document.getElementById(fid);
+    if (el) el.classList.add('show-all-lines');
+  }}
+  function toggleAllFileCards(openState) {{
+    document.querySelectorAll('.file-card').forEach(function(d) {{
+      if (getComputedStyle(d).display !== 'none') d.open = openState;
+    }});
+  }}
+  function cycleCodePaneHeight() {{
+    __paneModeIdx = (__paneModeIdx + 1) % 3;
+    document.body.classList.remove('pane-xl', 'pane-full');
+    var btn = document.getElementById('btnPaneHeight');
+    if (__paneModeIdx === 1) {{
+      document.body.classList.add('pane-xl');
+      if (btn) btn.textContent = '↕ 视窗高度：加高 (1280px)';
+    }} else if (__paneModeIdx === 2) {{
+      document.body.classList.add('pane-full');
+      if (btn) btn.textContent = '↕ 视窗高度：全高铺开';
+    }} else {{
+      if (btn) btn.textContent = '↕ 视窗高度：高窗 (780px)';
+    }}
+  }}
+  function jumpToDiffFile(fid, ln) {{
+    if (!fid) return;
+    var card = document.getElementById(fid);
+    if (!card) return;
+    card.open = true;
+    var row = document.getElementById(fid + '-L' + ln) || card;
+    row.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+    row.classList.add('row-flash');
+    setTimeout(function() {{ row.classList.remove('row-flash'); }}, 2200);
+  }}
+</script>
 </body>
 </html>
 """
