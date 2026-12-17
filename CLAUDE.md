@@ -30,8 +30,6 @@ Test paths are `tests/` and `phone_pilot/tests/` (configured in `pyproject.toml`
 - `phone-pilot-web` → `phone_pilot.web:_cli` — local v4.0 acceptance & scene restoration dashboard (`stdlib http.server`) on `:8686`.
 - `phone-pilot-restore` → `phone_pilot.scene_cli:main` — CLI read-only inspection and SHA256-approved declarative scene restoration (`phone_pilot.scene.v1`).
 
-> Full product & technical documentation center (SSoT): `<DOC_ROOT>/phone_pilot/00-index/INDEX.md` (where `<DOC_ROOT>` resolves via `$AGENT_DOC_ROOT`).
-
 ## Architecture
 
 The codebase is layered. Understanding the flow from MCP tool → driver is key:

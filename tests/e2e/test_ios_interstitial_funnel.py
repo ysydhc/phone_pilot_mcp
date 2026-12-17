@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """E2E Test: iOS Interstitial Lifecycle Funnel (类人脑页面记忆图谱装配验证大脚本).
 
-通过 PageNode 原子页面记忆与装配流程，验证 iOS SampleZzDemoApp 插屏广告从导航、
+通过 PageNode 原子页面记忆与装配流程，验证 iOS SampleAdDemo 插屏广告从导航、
 加载样式到成功曝光全链路。
 """
 

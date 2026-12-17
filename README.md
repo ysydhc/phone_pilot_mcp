@@ -123,14 +123,7 @@ if __name__ == "__main__":
 
 - **跨平台能力分级明细**：[FEATURE_MATRIX.md](FEATURE_MATRIX.md)
 - **维护者代码架构与模块规范**：[CLAUDE.md](CLAUDE.md)
-- **全量产品与技术知识中心（外部 `<DOC_ROOT>/phone_pilot/`，由 `$AGENT_DOC_ROOT` 指定）**：
-  - 全景索引与进度看板：`<DOC_ROOT>/phone_pilot/00-index/INDEX.md`
-  - 新项目 15 分钟零侵入接入与双 Profile 契约（`pp_profile.v2` / `acceptance_profile.v1`）：`<DOC_ROOT>/phone_pilot/01-knowledge/integration-and-profiles-spec.md`
-  - v4.0 极速人眼审片工作台与受控现场复原边界手册：`<DOC_ROOT>/phone_pilot/01-knowledge/human-acceptance-and-restore-guide.md`
-  - 六层架构与 L1 零业务耦合宪章：`<DOC_ROOT>/phone_pilot/01-knowledge/product-and-architecture-overview.md`
-  - 四维质量打分、新鲜度门禁与排障手册：`<DOC_ROOT>/phone_pilot/01-knowledge/quality-scoring-and-triage-spec.md`
-  - 多 Agent 并发设备租约锁与录制转脚本规范：`<DOC_ROOT>/phone_pilot/01-knowledge/agent-concurrency-and-authoring.md`
-  - 四大 CLI / 95 项 MCP / 65 项 `script_api` / 环境变量全量字典：`<DOC_ROOT>/phone_pilot/01-knowledge/reference-cli-mcp-script-api.md`
+- **快速示例与工具枚举**：运行 `phone-pilot-call --list-tools` 与 `phone-pilot-call --list-script-api` 查看实时工具字典，或参考 [easy_use/example_script.py](easy_use/example_script.py)
 
 ---
 

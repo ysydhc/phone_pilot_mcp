@@ -319,10 +319,10 @@ def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untr
         resolve_ios_coverage_binaries,
     )
 
-    assert is_test_source_path("xadsdk_lib_sdk/src/test/java/cc/demo/AdMBannerViewTest.java") is True
-    assert is_test_source_path("Tests/ADMBannerHtmlRendererTests.m") is True
+    assert is_test_source_path("sample_lib_sdk/src/test/java/cc/demo/SampleBannerViewTest.java") is True
+    assert is_test_source_path("Tests/SampleBannerHtmlRendererTests.m") is True
     assert is_test_source_path("test/test_api/src/main/java/cc/demo/CloudConfigRegistry.java") is True
-    assert is_test_source_path("xadsdk_lib_sdk/src/main/java/cc/demo/AdMBannerView.java") is False
+    assert is_test_source_path("sample_lib_sdk/src/main/java/cc/demo/SampleBannerView.java") is False
 
     # Build a git repo with tracked prod + tracked test + header + Java interface + untracked new prod + untracked new test
     repo = tmp_path / "sdk_repo"
@@ -331,10 +331,10 @@ def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untr
     subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo, check=True)
 
-    prod_m = repo / "SDK/Core/ADMBannerRequestInfo.m"
-    prod_h = repo / "SDK/Core/ADMBannerRequestInfo.h"
+    prod_m = repo / "SDK/Core/SampleBannerRequestInfo.m"
+    prod_h = repo / "SDK/Core/SampleBannerRequestInfo.h"
     java_iface = repo / "SDK/Api/IAdRequestParam.java"
-    old_test = repo / "Tests/ADMBannerTests.m"
+    old_test = repo / "Tests/SampleBannerTests.m"
     for p in (prod_m, prod_h, java_iface, old_test):
         p.parent.mkdir(parents=True, exist_ok=True)
     prod_m.write_text("// base\n", encoding="utf-8")
@@ -346,11 +346,11 @@ def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untr
 
     # 1) Modify tracked `.m` (including an internal `@interface` forward decl + `NSString *const` constant + real logic)
     prod_m.write_text(
-        "@interface ADMAdRequestInfo (Forward)\n"
+        "@interface SampleAdRequestInfo (Forward)\n"
         "- (NSDictionary *)getAdUnitProperty;\n"
         "@end\n"
-        "NSString *const kADMKeySupportWeb = @\"support_web\";\n"
-        "@implementation ADMBannerRequestInfo\n"
+        "NSString *const kSampleKeySupportWeb = @\"support_web\";\n"
+        "@implementation SampleBannerRequestInfo\n"
         "- (int)computeFlag:(BOOL)on {\n"
         "    if (on) {\n"
         "        return 1;\n"
@@ -362,7 +362,7 @@ def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untr
     )
     # 2) Modify pure declaration `.h` header and Java `interface` + `static final` constants
     prod_h.write_text(
-        "@interface ADMBannerRequestInfo : NSObject\n"
+        "@interface SampleBannerRequestInfo : NSObject\n"
         "- (BOOL)isHtmlCreative;\n"
         "- (instancetype)initWithWidth:(int)w\n"
         "                       height:(int)h;\n"
@@ -383,10 +383,10 @@ def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untr
     new_test.write_text("public class NewRendererTest { void t() { int a = 1; } }\n", encoding="utf-8")
 
     # 4) Add brand-new untracked production file (MUST be included automatically when diffing working tree!)
-    new_prod = repo / "SDK/Renderer/ADMBannerHtmlRenderer.m"
+    new_prod = repo / "SDK/Renderer/SampleBannerHtmlRenderer.m"
     new_prod.parent.mkdir(parents=True, exist_ok=True)
     new_prod.write_text(
-        "@implementation ADMBannerHtmlRenderer\n"
+        "@implementation SampleBannerHtmlRenderer\n"
         "- (void)mount {\n"
         "    int x = 42;\n"
         "}\n"
@@ -396,13 +396,13 @@ def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untr
 
     lcov_txt = (
         "TN:\n"
-        "SF:SDK/Core/ADMBannerRequestInfo.m\n"
+        "SF:SDK/Core/SampleBannerRequestInfo.m\n"
         "DA:7,5\n"
         "DA:8,5\n"
         "DA:10,0\n"
         "end_of_record\n"
         "TN:\n"
-        "SF:SDK/Renderer/ADMBannerHtmlRenderer.m\n"
+        "SF:SDK/Renderer/SampleBannerHtmlRenderer.m\n"
         "DA:3,2\n"
         "end_of_record\n"
     )
@@ -429,10 +429,10 @@ def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untr
     rep = json.loads(json_out.read_text(encoding="utf-8"))
     reported_files = {f["file"] for f in rep["files"]}
     # Only the 2 real production implementation files appear; tests, `.h`, and pure Java interface are all excluded!
-    assert reported_files == {"SDK/Core/ADMBannerRequestInfo.m", "SDK/Renderer/ADMBannerHtmlRenderer.m"}
-    # Only L10 (`return 0;`) in `ADMBannerRequestInfo.m` is uncovered; L2 forward decl & L4 `NSString *const` are NOT false red lines!
+    assert reported_files == {"SDK/Core/SampleBannerRequestInfo.m", "SDK/Renderer/SampleBannerHtmlRenderer.m"}
+    # Only L10 (`return 0;`) in `SampleBannerRequestInfo.m` is uncovered; L2 forward decl & L4 `NSString *const` are NOT false red lines!
     assert rep["summary"]["uncovered_line_count"] == 1
-    assert rep["uncovered_hunks"][0]["file"] == "SDK/Core/ADMBannerRequestInfo.m"
+    assert rep["uncovered_hunks"][0]["file"] == "SDK/Core/SampleBannerRequestInfo.m"
     assert rep["uncovered_hunks"][0]["lines"] == [10]
 
     # 5) Verify `resolve_ios_coverage_binaries` auto-discovers instrumented sibling `.app` + `.framework` and skips uninstrumented pods
@@ -460,8 +460,8 @@ def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untr
         },
         file_contents={
             "SDK/ForwardProto.m": [
-                "@protocol ADMDelegate;",
-                "@implementation ADMWorker",
+                "@protocol SampleDelegate;",
+                "@implementation SampleWorker",
                 "- (int)work { return 7; }",
                 "@end",
             ],
