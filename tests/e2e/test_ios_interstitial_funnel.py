@@ -22,7 +22,7 @@ class IOSDemoMainPage(PageNode):
 
     signature = PageSignature(
         name="IOSDemoMainPage",
-        required_elements=["AdMasterSDK Demo", "Interstitial", "Rewarded Video"],
+        required_elements=["SampleAdSDK Demo", "Interstitial", "Rewarded Video"],
     )
 
     def tap_interstitial(self) -> dict:
@@ -130,7 +130,7 @@ def run_test() -> bool:
     main_page = IOSDemoMainPage(ctx)
     if not main_page.is_current():
         print("  ℹ️ 当前不在主页，尝试点击顶部返回按钮回到主页...")
-        ctx.tap_when_ready("AdMasterSDK Demo")
+        ctx.tap_when_ready("SampleAdSDK Demo")
         time.sleep(1.2)
 
     if main_page.is_current():

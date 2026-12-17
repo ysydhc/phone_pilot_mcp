@@ -180,7 +180,7 @@
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
       <button type="button" class="btn-sm" onclick="if(window.copyMarkdownSummary)window.copyMarkdownSummary()" style="background:rgba(37,99,235,.12);color:var(--blue);border-color:rgba(59,130,246,.4);font-weight:700;">
-        📋 一键复制验收结论 (贴 iCafe / IM)
+        📋 一键复制验收结论 (贴 Issue / IM)
       </button>
     </div>
   </div>
@@ -443,7 +443,7 @@
     }
   });
 
-  // 2. One-click copy Markdown report summary for iCafe / PR / IM
+  // 2. One-click copy Markdown report summary for Issue / PR / IM
   window.copyMarkdownSummary = function() {
     let md = '';
     try {
@@ -455,7 +455,7 @@
     }
     if (window.copyToClipboard) {
       window.copyToClipboard(md);
-      if (window.showToast) window.showToast('📋 已复制 Markdown 验收结论，可直接粘贴至 iCafe 卡片 / CR / 如流！');
+      if (window.showToast) window.showToast('📋 已复制 Markdown 验收结论，可直接粘贴至 Issue / PR / IM！');
     }
   };
 

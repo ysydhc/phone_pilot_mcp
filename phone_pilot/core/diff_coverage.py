@@ -184,7 +184,7 @@ def resolve_ios_coverage_binaries(
             if fw_root.is_dir():
                 for fw in sorted(fw_root.glob("*.framework")):
                     _add(_resolve_bundle_executable(fw), require_covmap=True)
-        # 2) Sibling `.app` and `.framework` products built alongside primary (e.g. `AdMasterSDK.framework` + `SampleZzDemoApp.app`)
+        # 2) Sibling `.app` and `.framework` products built alongside primary (e.g. `SampleAdSDK.framework` + `SampleAdDemo.app`)
         if products_dir.is_dir():
             for sib in sorted([*products_dir.glob("*.app"), *products_dir.glob("*.framework")]):
                 _add(_resolve_bundle_executable(sib), require_covmap=True)

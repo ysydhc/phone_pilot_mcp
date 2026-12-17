@@ -50,7 +50,7 @@ class IOSAdFormatSpec:
     sub_style_label: Optional[str]
     expected_render_keywords: tuple[str, ...]
     canonical_format: str
-    back_labels: tuple[str, ...] = ("AdMasterSDK Demo", "Back", "返回", "Close", "Skip")
+    back_labels: tuple[str, ...] = ("SampleAdSDK Demo", "Back", "返回", "Close", "Skip")
 
 
 IOS_AD_FORMAT_SPECS: dict[str, IOSAdFormatSpec] = {
@@ -233,7 +233,7 @@ class IOSDemoHomePage(PageNode):
 
     signature = PageSignature(
         name="IOSDemoHomePage",
-        required_elements=["AdMasterSDK Demo"],
+        required_elements=["SampleAdSDK Demo"],
     )
 
 
@@ -327,7 +327,7 @@ class IOSBatchContext:
         home = IOSDemoHomePage(self)
         if home.is_current():
             return True
-        for back_label in ("Back Home", "AdMasterSDK Demo", "Back", "返回", "Close"):
+        for back_label in ("Back Home", "SampleAdSDK Demo", "Back", "返回", "Close"):
             res = self.tap_text(back_label, timeout_s=0.6)
             if res.get("ok") and home.is_current():
                 return True
@@ -449,7 +449,7 @@ class SimulatedIOSAdDemoDriver:
             return {
                 "ok": True,
                 "elements": [
-                    {"index": 0, "label": "AdMasterSDK Demo", "bounds": [0, 0, 390, 88]},
+                    {"index": 0, "label": "SampleAdSDK Demo", "bounds": [0, 0, 390, 88]},
                     {"index": 1, "label": "Banner", "bounds": [20, 120, 370, 170]},
                     {"index": 2, "label": "Native", "bounds": [20, 190, 370, 240]},
                     {"index": 3, "label": "Interstitial", "bounds": [20, 260, 370, 310]},

@@ -205,7 +205,7 @@ class TestAdDomainActions:
             live_buffer.extend(
                 [
                     "04-12 10:00:01.000 I/Interstitial: LOAD_AD start",
-                    "04-12 10:00:01.500 I/AdMaster: lifecycle_stage READY",
+                    "04-12 10:00:01.500 I/SampleAd: lifecycle_stage READY",
                 ]
             )
             driver.clear_log()  # Archives LOAD + READY before clearing
@@ -214,7 +214,7 @@ class TestAdDomainActions:
             live_buffer.extend(
                 [
                     "04-12 10:00:02.000 I/Interstitial: SHOW_OK",
-                    "04-12 10:00:02.100 I/AdMaster: lifecycle_stage IMPRESSION",
+                    "04-12 10:00:02.100 I/SampleAd: lifecycle_stage IMPRESSION",
                 ]
             )
             driver.clear_log()  # Archives RENDER + IMPRESSION before clearing
@@ -222,8 +222,8 @@ class TestAdDomainActions:
             # Step 3: CLICK + CLOSE emitted (still in live logcat)
             live_buffer.extend(
                 [
-                    "04-12 10:00:03.000 I/AdMaster: lifecycle_stage CLICK",
-                    "04-12 10:00:04.000 I/AdMaster: lifecycle_stage CLOSE",
+                    "04-12 10:00:03.000 I/SampleAd: lifecycle_stage CLICK",
+                    "04-12 10:00:04.000 I/SampleAd: lifecycle_stage CLOSE",
                 ]
             )
 

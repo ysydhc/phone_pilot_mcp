@@ -22,9 +22,9 @@ class TestGetCurrentFocus(unittest.TestCase):
     ) -> None:
         mock_proc = MagicMock()
         mock_proc.stdout = (
-            "  mCurrentFocus=Window{d76810d u0 cc.admaster.android.demo/"
-            "cc.admaster.android.demo.InterstitialActivity}\n"
-            "  mFocusedApp=ActivityRecord{9008982 u0 cc.admaster.android.demo/"
+            "  mCurrentFocus=Window{d76810d u0 com.example.adsdk.demo/"
+            "com.example.adsdk.demo.InterstitialActivity}\n"
+            "  mFocusedApp=ActivityRecord{9008982 u0 com.example.adsdk.demo/"
             ".InterstitialActivity t1939}\n"
         )
         mock_run.return_value = mock_proc
@@ -33,8 +33,8 @@ class TestGetCurrentFocus(unittest.TestCase):
         self.assertEqual(
             res,
             {
-                "package": "cc.admaster.android.demo",
-                "activity": "cc.admaster.android.demo.InterstitialActivity",
+                "package": "com.example.adsdk.demo",
+                "activity": "com.example.adsdk.demo.InterstitialActivity",
             },
         )
         cmd = mock_run.call_args[0][0]

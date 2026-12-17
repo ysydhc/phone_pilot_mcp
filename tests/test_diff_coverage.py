@@ -437,7 +437,7 @@ def test_denominator_hygiene_excludes_tests_headers_interfaces_and_includes_untr
 
     # 5) Verify `resolve_ios_coverage_binaries` auto-discovers instrumented sibling `.app` + `.framework` and skips uninstrumented pods
     prod_dir = tmp_path / "Build" / "Products" / "Debug-iphonesimulator"
-    sdk_fw = prod_dir / "AdMasterSDK.framework" / "AdMasterSDK"
+    sdk_fw = prod_dir / "SampleAdSDK.framework" / "SampleAdSDK"
     demo_app = prod_dir / "SampleZzDemoApp.app" / "SampleZzDemoApp"
     third_party_fw = prod_dir / "SampleZzDemoApp.app" / "Frameworks" / "ThirdPartyAds.framework" / "ThirdPartyAds"
     for b in (sdk_fw, demo_app, third_party_fw):

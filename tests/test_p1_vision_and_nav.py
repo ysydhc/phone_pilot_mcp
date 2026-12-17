@@ -77,7 +77,7 @@ def test_visual_oracle_vlm_pass_and_fail_via_mock_transport():
         _make_png((120, 140, 200)),
         case_id="cc_retention_dialog_forced",
         phase="T3_endcard",
-        task_context={"card_id": "adx-sdk-547", "title": "Reward Tailframe Fix"},
+        task_context={"card_id": "sdk-demo-547", "title": "Reward Tailframe Fix"},
     )
     assert verdict.verdict == "PASS"
     assert verdict.confidence == pytest.approx(0.96)

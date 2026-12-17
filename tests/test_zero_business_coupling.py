@@ -16,12 +16,12 @@ from phone_pilot.core.pp_profile import (
 from phone_pilot.core.scene_restore import _action_label
 
 FORBIDDEN_BUSINESS_RE = re.compile(
-    r"(?:\b(?:adx|admtest|admaster|baidujp|mediago|houyi|s_vld|topon|tradplus|app_ad_rev|SHOW_CALLED)\b"
+    r"(?:\b(?:admtest|samplecorp_internal|s_vld|topon|tradplus|app_ad_rev|SHOW_CALLED)\b"
     r"|\badm_[a-z0-9_]+"
     r"|\bonAd[A-Z][A-Za-z0-9_]*"
     r"|\bdemo_(?:show|load)[a-z0-9_]*"
     r"|/sdk/(?:mock/)?bid"
-    r"|cc\.admaster|com\.baidujp|admasterdemo://|admtest://|10009000)",
+    r"|com\.samplecorp\.ads|sampleadsdk://|admtest://|10009000)",
     re.IGNORECASE,
 )
 

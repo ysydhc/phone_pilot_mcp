@@ -54,7 +54,7 @@ class SimulatedCommercialAppDriver:
         elements: list[dict[str, Any]] = [
             {
                 "index": 0,
-                "text": "AdMasterSDK Demo",
+                "text": "SampleAdSDK Demo",
                 "resource_id": "com.demo:id/title_bar",
                 "class_name": "android.widget.TextView",
                 "bounds": [0, 0, 1080, 120],
@@ -420,7 +420,7 @@ class TestFullAdFormatsE2E:
             # Navigate back to home via PageSignature
             home_sig = PageSignature(
                 name="HomePage",
-                required_elements=["AdMasterSDK Demo", "Splash Ad", "Banner Ad"],
+                required_elements=["SampleAdSDK Demo", "Splash Ad", "Banner Ad"],
             )
             back_res = navigator.navigate_to(home_sig, max_hops=3)
             assert back_res["ok"] is True

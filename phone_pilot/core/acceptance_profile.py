@@ -475,7 +475,7 @@ def build_markdown_report_summary(
     key_logs: list[str],
     profile: dict[str, Any],
 ) -> str:
-    """Build a human-friendly Markdown acceptance summary for one-click pasting to iCafe / PR / IM."""
+    """Build a human-friendly Markdown acceptance summary for one-click pasting to Issue / PR / IM."""
     scenes = catalog.get("scenes") or []
     total_scenes = catalog.get("total_scenes") or len(scenes) or 1
     passed_scenes = catalog.get("passed_scenes") or sum(
