@@ -1086,12 +1086,27 @@ class AppExplorer:
         return ordered, skipped_count, all_scored
 
     def _is_destructive(self, text: str) -> bool:
-        """检查文本是否命中破坏性动作黑名单。"""
-        clean = text.strip().lower()
-        if not clean:
+        """检查文本是否命中破坏性动作黑名单（含零宽剥离、四路 Unicode/同形字归一化与取消键豁免）。"""
+        from phone_pilot.core.guard.safety_floor import (
+            clean_ui_text,
+            has_mixed_confusable_scripts,
+            is_backs_out_label,
+            normalize_safety_readings,
+        )
+
+        cleaned = clean_ui_text(text)
+        if not cleaned:
             return False
+        if has_mixed_confusable_scripts(cleaned):
+            return True
+        if is_backs_out_label(cleaned):
+            return False
+        readings = normalize_safety_readings(cleaned)
         for bl in self.blacklist:
-            if bl.lower() in clean:
+            bl_norm = clean_ui_text(bl).casefold()
+            if not bl_norm:
+                continue
+            if any(bl_norm in r for r in readings):
                 return True
         return False
 

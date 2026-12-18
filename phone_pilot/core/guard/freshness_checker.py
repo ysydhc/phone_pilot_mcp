@@ -49,6 +49,35 @@ DEFAULT_IGNORE_DIRS: tuple[str, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class ProcessIdentity:
+    """Strong process instance identity ``(pid, start_token)`` guarding against PID reuse & silent respawn."""
+
+    pid: int
+    start_token: str = ""
+    package_name: str = ""
+
+    def still_bound(self, current: "ProcessIdentity | None") -> bool:
+        """Return True iff ``current`` represents the exact same kernel process instance."""
+        if current is None or self.pid <= 0 or current.pid != self.pid:
+            return False
+        if self.start_token and current.start_token and self.start_token != current.start_token:
+            return False
+        return True
+
+
+def capture_process_identity(
+    driver: Any,
+    package_name: str,
+) -> ProcessIdentity | None:
+    """Capture ``(pid, kernel_start_token)`` for ``package_name`` on Android/iOS."""
+    pid, pid_mtime, _ = _query_driver_process_state(driver, package_name)
+    if pid <= 0:
+        return None
+    token = f"{pid_mtime:.3f}" if pid_mtime is not None else ""
+    return ProcessIdentity(pid=pid, start_token=token, package_name=package_name)
+
+
 @dataclass
 class FreshnessReport:
     """构建产物与运行进程的新鲜度核查报告 / Freshness verification report."""

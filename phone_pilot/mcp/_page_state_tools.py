@@ -18,8 +18,16 @@ from phone_pilot.mcp._helpers import get_driver, _resolve_device_serial
 
 
 PAGE_ELEMENTS_CACHE_TTL_S: float = 30.0
+PAGE_ELEMENTS_REVERIFY_AFTER_S: float = 1.5
 _SCREEN_SIZE_TTL_S: float = 300.0
 _SCREEN_SIZE_CACHE: dict[tuple[str, str], tuple[int, int, float]] = {}
+_TABLE_SEQ_COUNTER: int = 0
+
+
+def _next_table_id() -> str:
+    global _TABLE_SEQ_COUNTER
+    _TABLE_SEQ_COUNTER += 1
+    return f"tbl_{_TABLE_SEQ_COUNTER}"
 
 
 def _cache_page_elements(
@@ -29,15 +37,72 @@ def _cache_page_elements(
     elements: list[dict],
     scrollable: list[dict],
     texts: list[str],
-) -> None:
-    """Cache collected page elements with a 30s TTL for subsequent tap_element calls."""
+    *,
+    table_id: str = "",
+) -> str:
+    """Cache collected page elements with a 30s TTL and monotonic table metadata."""
+    tid = table_id or _next_table_id()
     if not serial:
-        return
+        return tid
     ui_snapshot_cache.put_snapshot(
         (plat, serial, "page_elements", bool(include_invisible)),
         (elements, scrollable, texts),
         ttl_s=PAGE_ELEMENTS_CACHE_TTL_S,
     )
+    ui_snapshot_cache.put_snapshot(
+        (plat, serial, "page_elements_meta", bool(include_invisible)),
+        {"table_id": tid, "captured_mono": time.monotonic()},
+        ttl_s=PAGE_ELEMENTS_CACHE_TTL_S,
+    )
+    return tid
+
+
+def _get_cached_page_elements_meta(
+    plat: str,
+    serial: str,
+    include_invisible: bool,
+) -> Optional[dict[str, Any]]:
+    if not serial:
+        return None
+    meta = ui_snapshot_cache.get_snapshot(
+        (plat, serial, "page_elements_meta", bool(include_invisible))
+    )
+    return meta if isinstance(meta, dict) else None
+
+
+def _detect_element_drift(expected: dict[str, Any], live_elements: list[dict[str, Any]], index: int) -> Optional[dict[str, Any]]:
+    """Verify cached ``expected`` element still matches a live element without dangerous drift.
+
+    Returns the matched live element dict when valid, or ``None`` when stale/drifted
+    (inspired by Freefall ``Executor.swift:executeElement`` ``stale_target`` guard).
+    """
+    exp_type = str(expected.get("type") or "")
+    exp_label = str(expected.get("label") or "").strip()
+    exp_rid = str(expected.get("resource_id") or "").strip()
+    exp_center = expected.get("center") or [0, 0]
+    exp_bounds = expected.get("bounds")
+    tol_px = 48.0
+    if isinstance(exp_bounds, (list, tuple)) and len(exp_bounds) == 4:
+        tol_px = max(48.0, abs(float(exp_bounds[2]) - float(exp_bounds[0])) * 0.5)
+
+    def _matches(cand: dict[str, Any]) -> bool:
+        if str(cand.get("type") or "") != exp_type:
+            return False
+        if exp_rid and str(cand.get("resource_id") or "").strip() != exp_rid:
+            return False
+        if exp_label and str(cand.get("label") or "").strip() != exp_label:
+            return False
+        c_pt = cand.get("center") or [0, 0]
+        if abs(float(c_pt[0]) - float(exp_center[0])) > tol_px or abs(float(c_pt[1]) - float(exp_center[1])) > tol_px:
+            return False
+        return True
+
+    if 0 <= index < len(live_elements) and _matches(live_elements[index]):
+        return live_elements[index]
+    for cand in live_elements:
+        if _matches(cand):
+            return cand
+    return None
 
 
 def _get_cached_page_elements(
@@ -110,10 +175,11 @@ def _build_post_action_page_state(
     elements, scrollable, all_texts = _collect_page_elements(
         driver, include_invisible=include_invisible
     )
-    _cache_page_elements(
+    tid = _cache_page_elements(
         plat, serial, include_invisible, elements, scrollable, all_texts
     )
     return {
+        "table_id": tid,
         "activity": activity,
         "elements": elements,
         "element_count": len(elements),
@@ -283,18 +349,20 @@ def _collect_page_elements(
             continue
         seen_elem_keys.add(dedup_key)
 
-        elements.append(
-            {
-                "index": len(elements),
-                "type": elem_type,
-                "label": label,
-                "center": list(center),
-                "bounds": list(bounds) if bounds else None,
-                "clickable": bool(node.clickable),
-                "scrollable": bool(node.scrollable),
-                "resource_id": rid,
-            }
-        )
+        elem_dict: dict[str, Any] = {
+            "index": len(elements),
+            "type": elem_type,
+            "label": label,
+            "center": list(center),
+            "bounds": list(bounds) if bounds else None,
+            "clickable": bool(node.clickable),
+            "scrollable": bool(node.scrollable),
+            "resource_id": rid,
+        }
+        cn_low = (node.class_name or "").lower()
+        if any(k in cn_low or k in rid.lower() for k in ("dialog", "alert", "sheet", "popup", "modal")):
+            elem_dict["layer"] = "dialog"
+        elements.append(elem_dict)
 
     # Sort elements by visual position (top-to-bottom, left-to-right)
     elements.sort(key=lambda e: (e["center"][1], e["center"][0]))
@@ -444,7 +512,7 @@ async def phone_get_page_state(
             window_stack = f_wins.result()
             elements, scrollable_areas, all_texts = f_elems.result()
 
-        _cache_page_elements(
+        table_id = _cache_page_elements(
             plat, serial, include_invisible, elements, scrollable_areas, all_texts
         )
 
@@ -485,6 +553,7 @@ async def phone_get_page_state(
 
         result = {
             "ok": True,
+            "table_id": table_id,
             "device_serial": serial,
             "platform": plat,
             "activity": activity_info,
@@ -502,6 +571,7 @@ async def phone_get_page_state(
             from phone_pilot.core.ui.projection import project_page_state
 
             projected = project_page_state(result, focus=focus, compact=True)
+            projected["table_id"] = table_id
             projected["device_serial"] = serial
             projected["platform"] = plat
             projected["ime"] = ime_state
@@ -523,9 +593,12 @@ async def phone_tap_element(
     wait_ms: int = 500,
     include_invisible: bool = False,
     return_page_state: bool = False,
+    expected_table_id: str = "",
+    expected_label: str = "",
+    verify_freshness_after_ms: int = 1500,
 ) -> dict:
-    """通过元素编号点击页面元素（配合 phone_get_page_state 使用）。
-    Tap a page element by its index from phone_get_page_state.
+    """通过元素编号点击页面元素（配合 phone_get_page_state 使用，内置 stale_target 防漂移重验）。
+    Tap a page element by its index from phone_get_page_state with stale_target verification.
 
     Parameters / 参数:
         index: 元素编号（来自 phone_get_page_state 返回的 elements[].index）/ Element index
@@ -534,15 +607,9 @@ async def phone_tap_element(
         wait_ms: 点击后等待毫秒数，默认 500 / Wait after tap in ms, default 500
         include_invisible: 是否包含不可见元素，默认 False / Include invisible elements
         return_page_state: 点击后是否直接采集并返回新页面状态，默认 False / Return post-tap page state
-
-    Returns / 返回值:
-        dict: {"ok": True, "index": int, "center": [x, y], "label": str, "type": str, "snapshot_hit": bool}
-        或 {"ok": False, "error": str}
-
-    Notes / 特殊逻辑:
-        - 优先复用 30s 内的 phone_get_page_state 元素快照（snapshot_hit=True）
-        - 快照未命中或越界时回退实时 dump UI（snapshot_hit=False）
-        - index 越界时返回 error="index_out_of_range"
+        expected_table_id: 可选，预期元素快照 table_id，不匹配则返回 stale_target / Optional expected table_id
+        expected_label: 可选，预期元素文案，漂移则返回 stale_target / Optional expected element label
+        verify_freshness_after_ms: 缓存年龄超该毫秒数时自动重读校验防漂移（默认 1500ms；<=0 跳过）
     """
     resolved_serial, resolved_platform, err = _resolve_device_serial(
         device_serial or None, platform
@@ -557,10 +624,34 @@ async def phone_tap_element(
         driver = get_driver(serial, plat)
 
         cached = _get_cached_page_elements(plat, serial, include_invisible)
+        cached_meta = _get_cached_page_elements_meta(plat, serial, include_invisible)
+        if expected_table_id and cached_meta and cached_meta.get("table_id") != expected_table_id:
+            ui_snapshot_cache.invalidate_device_ui(serial, platform=plat)
+            return {
+                "ok": False,
+                "error": "stale_target",
+                "reason": "table_id_mismatch",
+                "expected_table_id": expected_table_id,
+                "actual_table_id": cached_meta.get("table_id", ""),
+                "index": index,
+                "device_serial": serial,
+                "platform": plat,
+            }
+
         if cached is not None and 0 <= index < len(cached[0]):
             elements = cached[0]
             snapshot_hit = True
         else:
+            if expected_table_id:
+                return {
+                    "ok": False,
+                    "error": "stale_target",
+                    "reason": "snapshot_expired_or_missing",
+                    "expected_table_id": expected_table_id,
+                    "index": index,
+                    "device_serial": serial,
+                    "platform": plat,
+                }
             elements, _scrollable, _texts = _collect_page_elements(
                 driver, include_invisible=include_invisible
             )
@@ -578,6 +669,69 @@ async def phone_tap_element(
             }
 
         elem = elements[index]
+        if expected_label and expected_label.strip() != str(elem.get("label") or "").strip():
+            ui_snapshot_cache.invalidate_device_ui(serial, platform=plat)
+            return {
+                "ok": False,
+                "error": "stale_target",
+                "reason": "expected_label_mismatch",
+                "expected_label": expected_label,
+                "actual_label": elem.get("label", ""),
+                "index": index,
+                "device_serial": serial,
+                "platform": plat,
+            }
+
+        # Re-verify aged snapshot (> verify_freshness_after_ms) before blind tap
+        if (
+            snapshot_hit
+            and verify_freshness_after_ms > 0
+            and cached_meta is not None
+            and (time.monotonic() - float(cached_meta.get("captured_mono") or 0.0)) * 1000.0
+            >= verify_freshness_after_ms
+        ):
+            live_elements, live_scroll, live_texts = _collect_page_elements(
+                driver, include_invisible=include_invisible
+            )
+            verified_elem = _detect_element_drift(elem, live_elements, index)
+            if verified_elem is None:
+                _cache_page_elements(
+                    plat, serial, include_invisible, live_elements, live_scroll, live_texts
+                )
+                return {
+                    "ok": False,
+                    "error": "stale_target",
+                    "reason": "element_drifted_or_covered",
+                    "index": index,
+                    "stale_label": elem.get("label", ""),
+                    "device_serial": serial,
+                    "platform": plat,
+                }
+            elem = verified_elem
+
+        # Enforce headless_scoped destructive floor on resolved element label before tapping
+        from phone_pilot.core.guard.safety_floor import assess_element_floor, get_safety_policy
+
+        pol = get_safety_policy()
+        if pol.mode == "headless_scoped":
+            dlg_ctx = "dialog" if elem.get("layer") == "dialog" else ""
+            verdict = assess_element_floor(
+                str(elem.get("label") or ""),
+                elem_type=str(elem.get("type") or ""),
+                dialog_text=dlg_ctx,
+                blacklist=pol.destructive_terms,
+            )
+            if not verdict["allowed"]:
+                return {
+                    "ok": False,
+                    "error": "SAFETY_BLOCKED",
+                    "policy": "headless_scoped",
+                    "tool": "phone_tap_element",
+                    "tier": verdict["tier"],
+                    "reason": verdict["reason"],
+                    "label": elem.get("label", ""),
+                }
+
         cx, cy = elem["center"]
 
         # Tap and immediately invalidate pre-tap UI snapshot

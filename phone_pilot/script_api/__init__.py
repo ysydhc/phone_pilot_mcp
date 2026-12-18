@@ -175,6 +175,13 @@ from .mock import (
     mock_assert_switched,
 )
 from phone_pilot.core.harness_bridge import AppHarnessClient
+from phone_pilot.core.capture.frame_ring import (
+    ChangeGate,
+    FrameRing,
+    FrameSample,
+    get_device_frame_ring,
+    wait_for_frame_delta,
+)
 
 __all__ = [
     # Core
@@ -241,6 +248,11 @@ __all__ = [
     "wait_for_activity",
     "wait_for_activity_change",
     "wait_for_page_stable",
+    "wait_for_frame_delta",
+    "FrameRing",
+    "FrameSample",
+    "ChangeGate",
+    "get_device_frame_ring",
     # UIAutomator 逃生通道
     "dump_ui",
     "raw_uia",

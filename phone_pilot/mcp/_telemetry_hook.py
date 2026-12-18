@@ -17,7 +17,13 @@ import threading
 import time
 from typing import Any
 
+from phone_pilot.core.guard.redact import redact_secrets
 from phone_pilot.core.telemetry.score_engine import record_tool_telemetry
+from phone_pilot.core.telemetry.six_clocks import (
+    ActionClocks,
+    bind_action_clocks,
+    reset_action_clocks,
+)
 
 _activity_lock = threading.Lock()
 _last_tool_activity_ts: float = time.monotonic()
@@ -61,6 +67,7 @@ def _record_call_telemetry(
     kwargs: dict[str, Any],
     result: Any,
     latency_ms: float,
+    clocks: ActionClocks | None = None,
 ) -> None:
     try:
         ok = True
@@ -71,7 +78,7 @@ def _record_call_telemetry(
 
         if isinstance(result, dict):
             ok = bool(result.get("ok", True))
-            err = str(result.get("error") or result.get("reason") or "")
+            err = redact_secrets(str(result.get("error") or result.get("reason") or ""))
             if "ui_changed" in result:
                 ui_changed = bool(result["ui_changed"])
             if "healed" in result:
@@ -93,12 +100,14 @@ def _record_call_telemetry(
             or ""
         )
 
-        # 过滤敏感大字段（例如 base64 图片或完整层次树）
+        # 过滤敏感大字段并对文本参数做线性凭证脱敏
         safe_args = {}
         for k, v in kwargs.items():
             if k in ("image_base64", "screenshot", "hierarchy", "elements"):
                 safe_args[k] = "<omitted>"
-            elif isinstance(v, (str, int, float, bool)):
+            elif isinstance(v, str):
+                safe_args[k] = redact_secrets(v)
+            elif isinstance(v, (int, float, bool)):
                 safe_args[k] = v
             elif isinstance(v, dict):
                 safe_args[k] = f"<dict keys={list(v.keys())[:5]}>"
@@ -146,38 +155,28 @@ def _record_call_telemetry(
             else:
                 underlying_action = f"{platform}_driver.{tool_name.replace('phone_', '')}()"
 
-        if not sub_steps:
-            p1_lat = round(latency_ms * 0.15, 1)
-            p2_lat = round(latency_ms * 0.70, 1)
-            p3_lat = round(latency_ms * 0.15, 1)
+        clock_summary: dict[str, float | None] = {}
+        if clocks is not None:
+            clock_summary = clocks.finalize()
+            if not sub_steps:
+                sub_steps = clocks.to_sub_steps(
+                    platform=platform,
+                    serial=serial,
+                    underlying_action=underlying_action,
+                    ok=ok,
+                    err=err,
+                )
+        elif not sub_steps:
             sub_steps = [
                 {
                     "step_index": 1,
-                    "name": f"Device Resolution & Driver Routing ({platform})",
-                    "step": f"Device Resolution & Driver Routing ({platform})",
-                    "latency_ms": p1_lat,
-                    "duration_ms": p1_lat,
-                    "status": "ok",
-                    "detail": f"Resolved device serial={serial or 'default'} on {platform.upper()}",
-                },
-                {
-                    "step_index": 2,
-                    "name": f"Execute Core Command: {tool_name}",
-                    "step": f"Execute Core Command: {tool_name}",
-                    "latency_ms": p2_lat,
-                    "duration_ms": p2_lat,
+                    "name": f"Dispatch Core Command: {tool_name}",
+                    "step": f"Dispatch Core Command: {tool_name}",
+                    "latency_ms": round(latency_ms, 2),
+                    "duration_ms": round(latency_ms, 2),
                     "status": "ok" if ok else "failed",
-                    "detail": f"Underlying action: {underlying_action}",
-                },
-                {
-                    "step_index": 3,
-                    "name": "State Drift & UI Change Verification",
-                    "step": "State Drift & UI Change Verification",
-                    "latency_ms": p3_lat,
-                    "duration_ms": p3_lat,
-                    "status": "ok",
-                    "detail": "Verified outcome" if ok else f"Failure: {err}",
-                },
+                    "detail": f"Underlying action: {underlying_action}" if ok else f"Failure: {err}",
+                }
             ]
 
         if (healed or heal_level > 0) and not healing_details:
@@ -196,8 +195,10 @@ def _record_call_telemetry(
         safe_res = {}
         if isinstance(result, dict):
             for rk, rv in result.items():
-                if rk not in ("image_base64", "screenshot", "hierarchy", "elements"):
-                    safe_res[rk] = rv
+                if rk not in ("image_base64", "screenshot", "hierarchy", "elements", "screenshot_base64", "screenshot_annotated_base64"):
+                    safe_res[rk] = redact_secrets(rv) if isinstance(rv, str) else rv
+        if clock_summary:
+            safe_res["clocks_ms"] = clock_summary
 
         record_tool_telemetry(
             tool_name=tool_name,
@@ -236,32 +237,40 @@ def install_telemetry_hook(mcp_server: Any) -> None:
                 @functools.wraps(fn)
                 async def async_wrapper(*a, **kw):
                     _enter_tool_call()
-                    t0 = time.time()
+                    clocks = ActionClocks(tool_name=tool_name)
+                    tok = bind_action_clocks(clocks)
+                    t0_mono = clocks.call_start_t
                     try:
                         result = await fn(*a, **kw)
                         return result
                     finally:
+                        clocks.call_done_t = time.monotonic()
+                        reset_action_clocks(tok)
                         _exit_tool_call()
                         if not excluded:
-                            lat = round((time.time() - t0) * 1000, 1)
+                            lat = round((clocks.call_done_t - t0_mono) * 1000.0, 2)
                             res_val = locals().get("result")
-                            _record_call_telemetry(tool_name, kw, res_val, lat)
+                            _record_call_telemetry(tool_name, kw, res_val, lat, clocks=clocks)
 
                 return decorator(async_wrapper)
 
             @functools.wraps(fn)
             def sync_wrapper(*a, **kw):
                 _enter_tool_call()
-                t0 = time.time()
+                clocks = ActionClocks(tool_name=tool_name)
+                tok = bind_action_clocks(clocks)
+                t0_mono = clocks.call_start_t
                 try:
                     result = fn(*a, **kw)
                     return result
                 finally:
+                    clocks.call_done_t = time.monotonic()
+                    reset_action_clocks(tok)
                     _exit_tool_call()
                     if not excluded:
-                        lat = round((time.time() - t0) * 1000, 1)
+                        lat = round((clocks.call_done_t - t0_mono) * 1000.0, 2)
                         res_val = locals().get("result")
-                        _record_call_telemetry(tool_name, kw, res_val, lat)
+                        _record_call_telemetry(tool_name, kw, res_val, lat, clocks=clocks)
 
             return decorator(sync_wrapper)
 

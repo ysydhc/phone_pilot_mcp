@@ -388,7 +388,7 @@ def wake_and_unlock(
         "unlocked_app",
         "unlocked",
     )
-    ok = unlocked or all(bool(a.get("ok")) for a in actions if isinstance(a, dict))
+    ok = unlocked if pin2 else (unlocked or all(bool(a.get("ok")) for a in actions if isinstance(a, dict)))
     return {
         "ok": ok,
         "device_serial": device_serial,

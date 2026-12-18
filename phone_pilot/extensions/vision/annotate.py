@@ -332,3 +332,49 @@ def is_mostly_black(
         "mean_gray": mean,
         "dark_ratio": dark_ratio,
     }
+
+
+def annotate_dry_run_plan(
+    image_bytes: bytes,
+    planned_steps: Sequence[dict],
+) -> bytes:
+    """Render a zero-side-effect Guide / Dry-Run overlay on ``image_bytes``.
+
+    Draws numbered target crosshairs, bounding boxes, and connecting trajectory
+    arrows between sequential planned actions (inspired by Freefall's Guide overlay).
+    Each entry in ``planned_steps`` may specify ``center`` ``[x, y]``, optional
+    ``bounds`` ``[x1, y1, x2, y2]``, and ``label`` (e.g. ``"1: tap Skip Ad"``).
+    """
+    img_bgr = decode_png_to_bgr(image_bytes).copy()
+    prev_pt: Optional[tuple[int, int]] = None
+    accent_bgr = (255, 140, 0)  # vivid cyan-blue in BGR
+    box_bgr = (0, 210, 120)
+
+    for idx, step in enumerate(planned_steps or [], start=1):
+        if not isinstance(step, dict):
+            continue
+        bounds = step.get("bounds")
+        center = step.get("center")
+        pt: Optional[tuple[int, int]] = None
+        if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
+            x1, y1, x2, y2 = int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3])
+            cv2.rectangle(img_bgr, (x1, y1), (x2, y2), box_bgr, 2)
+            pt = ((x1 + x2) // 2, (y1 + y2) // 2)
+        if isinstance(center, (list, tuple)) and len(center) >= 2:
+            pt = (int(center[0]), int(center[1]))
+        if pt is None:
+            continue
+
+        if prev_pt is not None and prev_pt != pt:
+            cv2.arrowedLine(img_bgr, prev_pt, pt, accent_bgr, 2, cv2.LINE_AA, tipLength=0.04)
+
+        cv2.circle(img_bgr, pt, 14, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.circle(img_bgr, pt, 14, accent_bgr, 2, cv2.LINE_AA)
+        label = str(step.get("label") or f"Step {idx}")[:48]
+        tx, ty = pt[0] + 18, max(24, pt[1] - 8)
+        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(img_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+        prev_pt = pt
+
+    return encode_bgr_to_png_bytes(img_bgr)
+

@@ -9,6 +9,7 @@ CommandRunner.run() runs subprocess with text=True which would corrupt PNG bytes
 from __future__ import annotations
 
 import base64
+import os
 import pathlib
 import struct
 import subprocess
@@ -130,6 +131,20 @@ def _fallback_screencap_file(device_serial: Optional[str]) -> bytes:
             pass
 
 
+def _effective_screencap_timeout(default_s: float = 6.0) -> float:
+    """Scale screencap timeout for non-loopback remote ADB sockets (e.g. VPN/LAN 4MB PNG transfer)."""
+    env_val = os.environ.get("PHONE_PILOT_SCREENCAP_TIMEOUT_S", "").strip()
+    if env_val:
+        try:
+            return max(1.0, float(env_val))
+        except ValueError:
+            pass
+    sock = os.environ.get("ADB_SERVER_SOCKET", "").strip().lower()
+    if sock.startswith("tcp:") and not any(h in sock for h in ("127.0.0.1", "localhost", "::1")):
+        return max(default_s, 22.0)
+    return default_s
+
+
 def take_screenshot_png_bytes(device_serial: Optional[str]) -> bytes:
     """
     Capture a screenshot from the device and return PNG bytes.
@@ -144,14 +159,15 @@ def take_screenshot_png_bytes(device_serial: Optional[str]) -> bytes:
 
     cmd = adb_prefix(device_serial) + ["exec-out", "screencap", "-p"]
     last_err = ""
+    eff_timeout = _effective_screencap_timeout(6.0)
     for attempt in range(1, 4):
         # Only log retries (attempt >= 2) or verbose mode
         if attempt > 1 or _current_log_level() >= 2:
             _log(f"[screenshot] capture (try={attempt})")
         try:
-            return _try_screencap_cmd(cmd, timeout_s=6.0)
+            return _try_screencap_cmd(cmd, timeout_s=eff_timeout)
         except subprocess.TimeoutExpired as e:
-            last_err = "timeout after 6.0s"
+            last_err = f"timeout after {eff_timeout:g}s"
             if attempt < 3:
                 time.sleep(0.15)
                 continue

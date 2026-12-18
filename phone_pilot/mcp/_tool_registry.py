@@ -87,6 +87,7 @@ EXTENDED_CATEGORIES: dict[str, list[str]] = {
         "phone_get_current_activity",
         "phone_get_focused_state",
         "phone_navigate_to",
+        "phone_decide",
     ],
     "app": [
         "phone_clear_data",
@@ -132,6 +133,7 @@ EXTENDED_CATEGORIES: dict[str, list[str]] = {
         "phone_push_and_run_monkey",
         "phone_check_freshness",
         "phone_verify_ad_format",
+        "phone_set_safety_policy",
     ],
     "script_record": [
         "phone_record_script_start",

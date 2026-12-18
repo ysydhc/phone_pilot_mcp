@@ -66,10 +66,15 @@ def _log(msg: str, *, end: str = "\n") -> None:
 
 
 def write_console_log(text: str) -> None:
-    """Write every tee producer through the same first-error latch."""
+    """Write every tee producer through the same first-error latch (with secret scrubbing)."""
     if _console_log_file:
         try:
-            _console_log_file.write(text)
+            safe_text = text
+            if os.getenv("PHONE_PILOT_REDACT_LOGS", "1") != "0" and text:
+                from phone_pilot.core.guard.redact import redact_secrets
+
+                safe_text = redact_secrets(text)
+            _console_log_file.write(safe_text)
             _console_log_file.flush()
         except Exception as exc:
             global _console_log_error

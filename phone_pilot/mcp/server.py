@@ -115,10 +115,16 @@ mcp = FastMCP("phone_pilot")
 from phone_pilot.mcp._recorder import install_recording_hook  # noqa: E402
 from phone_pilot.mcp._cache_hook import install_cache_invalidation_hook  # noqa: E402
 from phone_pilot.mcp._telemetry_hook import install_telemetry_hook  # noqa: E402
+from phone_pilot.mcp._safety_hook import (  # noqa: E402
+    install_safety_gate_hook,
+    register_safety_policy_tools,
+)
 
+# Outermost -> innermost at runtime: telemetry -> safety_gate -> recording -> cache_invalidation
+install_telemetry_hook(mcp)
+install_safety_gate_hook(mcp)
 install_recording_hook(mcp)
 install_cache_invalidation_hook(mcp)
-install_telemetry_hook(mcp)
 
 # ---------------------------------------------------------------------------
 # Re-export helpers for backward compatibility (used by __init__.py)
@@ -159,6 +165,9 @@ from phone_pilot.mcp._script_record_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._discovery_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._mock_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._evolution_tools import *  # noqa: E402, F401, F403
+from phone_pilot.mcp._decide_tools import *  # noqa: E402, F401, F403
+
+register_safety_policy_tools(mcp)
 
 # ---------------------------------------------------------------------------
 # Layered tool loading — hide extended tools to reduce agent context overhead.
