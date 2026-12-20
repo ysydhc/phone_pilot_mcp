@@ -76,21 +76,50 @@ def _detect_element_drift(expected: dict[str, Any], live_elements: list[dict[str
     Returns the matched live element dict when valid, or ``None`` when stale/drifted
     (inspired by Freefall ``Executor.swift:executeElement`` ``stale_target`` guard).
     """
+    if expected.get("layer") != "dialog" and any(
+        isinstance(e, dict) and e.get("layer") == "dialog" for e in live_elements
+    ):
+        return None
+
     exp_type = str(expected.get("type") or "")
     exp_label = str(expected.get("label") or "").strip()
     exp_rid = str(expected.get("resource_id") or "").strip()
     exp_center = expected.get("center") or [0, 0]
     exp_bounds = expected.get("bounds")
+    exp_clickable = bool(expected.get("clickable"))
     tol_px = 48.0
     if isinstance(exp_bounds, (list, tuple)) and len(exp_bounds) == 4:
         tol_px = max(48.0, abs(float(exp_bounds[2]) - float(exp_bounds[0])) * 0.5)
 
+    def _bounds_stationary(cand: dict[str, Any], max_edge_px: float = 12.0) -> bool:
+        cb = cand.get("bounds")
+        if not (
+            isinstance(exp_bounds, (list, tuple))
+            and len(exp_bounds) == 4
+            and isinstance(cb, (list, tuple))
+            and len(cb) == 4
+        ):
+            return False
+        return max(abs(float(a) - float(b)) for a, b in zip(exp_bounds, cb)) <= max_edge_px
+
     def _matches(cand: dict[str, Any]) -> bool:
+        cand_label = str(cand.get("label") or "").strip()
+        cand_rid = str(cand.get("resource_id") or "").strip()
+        if exp_rid and cand_rid and cand_rid != exp_rid:
+            return False
+        # Never allow a non-empty label to silently mutate into a DIFFERENT non-empty label
+        # (e.g. "Skip Ad" -> "Install Now" at the same coordinates).
+        if exp_label and cand_label and cand_label != exp_label:
+            return False
+        # Stationary unnamed container/icon (or newly aggregated child text on the exact same bounds)
+        if (not exp_label or not cand_label) and _bounds_stationary(cand):
+            if bool(cand.get("clickable")) == exp_clickable:
+                return True
         if str(cand.get("type") or "") != exp_type:
             return False
-        if exp_rid and str(cand.get("resource_id") or "").strip() != exp_rid:
+        if exp_rid and cand_rid != exp_rid:
             return False
-        if exp_label and str(cand.get("label") or "").strip() != exp_label:
+        if exp_label and cand_label != exp_label:
             return False
         c_pt = cand.get("center") or [0, 0]
         if abs(float(c_pt[0]) - float(exp_center[0])) > tol_px or abs(float(c_pt[1]) - float(exp_center[1])) > tol_px:
@@ -274,35 +303,162 @@ def _build_element_label(node) -> str:
     return " ".join(parts) if parts else ""
 
 
+def _inspect_black_frame(png_bytes: bytes | None) -> bool:
+    """Return True if screenshot bytes represent a solid black frame (e.g. FLAG_SECURE or screen off)."""
+    if not isinstance(png_bytes, (bytes, bytearray)) or len(png_bytes) < 64:
+        return False
+    try:
+        import math
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            gray = img.convert("L")
+            gray.thumbnail((64, 64))
+            vals = list(gray.tobytes())
+            if not vals:
+                return False
+            mean = sum(vals) / len(vals)
+            std = math.sqrt(sum((v - mean) ** 2 for v in vals) / len(vals))
+            return mean <= 8.0 and std < 2.0
+    except Exception:
+        return False
+
+
+def _ocr_fallback_elements_and_texts(png_bytes: bytes) -> tuple[list[dict], list[str]]:
+    """Build synthetic elements and visible texts from screenshot OCR when UIA fails with ui_not_idle."""
+    from phone_pilot.extensions.ocr.tesseract import ocr_image
+
+    raw_boxes = [
+        b
+        for b in ocr_image(png_bytes, psm=6)
+        if str(b.get("text") or "").strip() and float(b.get("conf", 0.0)) >= 20.0
+    ]
+    if not raw_boxes:
+        return [], []
+
+    # Cluster words into horizontal visual rows first (avoiding per-word height division skew),
+    # then sort each row left-to-right and merge adjacent words in the same phrase.
+    raw_boxes.sort(key=lambda b: (int(b["center_y"]), int(b["x"])))
+    rows: list[list[dict[str, Any]]] = []
+    for b in raw_boxes:
+        bcy = int(b["center_y"])
+        bh = max(1, int(b["h"]))
+        placed = False
+        for r in rows:
+            rcy = sum(int(x["center_y"]) for x in r) / len(r)
+            rh = max(max(1, int(x["h"])) for x in r)
+            if abs(bcy - rcy) <= max(14.0, max(rh, bh) * 0.55):
+                r.append(b)
+                placed = True
+                break
+        if not placed:
+            rows.append([b])
+
+    def _join_ocr_tokens(left: str, right: str) -> str:
+        if left and right and ("\u2e80" <= left[-1] <= "\u9fff") and ("\u2e80" <= right[0] <= "\u9fff"):
+            return f"{left}{right}"
+        return f"{left} {right}"
+
+    rows.sort(key=lambda r: sum(int(x["center_y"]) for x in r) / len(r))
+    merged: list[dict[str, Any]] = []
+    for r in rows:
+        r.sort(key=lambda b: int(b["x"]))
+        row_merged: list[dict[str, Any]] = []
+        for b in r:
+            bx, by, bw, bh = int(b["x"]), int(b["y"]), max(1, int(b["w"])), max(1, int(b["h"]))
+            txt = str(b["text"]).strip()
+            if row_merged:
+                prev = row_merged[-1]
+                p_h = max(1, prev["y2"] - prev["y1"])
+                gap = bx - prev["x2"]
+                if -6 <= gap <= max(p_h, bh) * 0.85:
+                    prev["text"] = _join_ocr_tokens(prev["text"], txt)
+                    prev["x1"] = min(prev["x1"], bx)
+                    prev["y1"] = min(prev["y1"], by)
+                    prev["x2"] = max(prev["x2"], bx + bw)
+                    prev["y2"] = max(prev["y2"], by + bh)
+                    continue
+            row_merged.append({"text": txt, "x1": bx, "y1": by, "x2": bx + bw, "y2": by + bh})
+        merged.extend(row_merged)
+
+    elements: list[dict] = []
+    all_texts: list[str] = []
+    for i, m in enumerate(merged):
+        cx = (m["x1"] + m["x2"]) // 2
+        cy = (m["y1"] + m["y2"]) // 2
+        lbl = m["text"]
+        all_texts.append(lbl)
+        elements.append(
+            {
+                "index": i,
+                "type": "ocr_text",
+                "label": lbl,
+                "center": [cx, cy],
+                "bounds": [m["x1"], m["y1"], m["x2"], m["y2"]],
+                "clickable": True,
+                "scrollable": False,
+                "resource_id": "",
+                "source": "ocr_fallback",
+            }
+        )
+    return elements, all_texts
+
+
 def _collect_page_elements(
     driver,
     *,
     include_invisible: bool = False,
+    allow_ocr_fallback: bool = True,
+    fallback_meta: Optional[dict[str, Any]] = None,
 ) -> tuple[list[dict], list[dict], list[str]]:
-    """从 UI 层级中收集交互元素、可滚动区域和全部可见文本。
+    """从 UI 层级中收集交互元素、可滚动区域和全部可见文本（遇到 ui_not_idle 自动降级 OCR 快路）。
     Collect interactive elements, scrollable areas and all visible texts from UI hierarchy.
-
-    提取自 phone_get_page_state 的核心逻辑，供多个 MCP 工具复用
-    （phone_get_page_state、phone_tap_element 等）。
-    Core logic extracted from phone_get_page_state for reuse across MCP tools.
-
-    Args:
-        driver: DeviceDriver 实例 / DeviceDriver instance
-        include_invisible: 包含不可见元素 / Include invisible elements
-
-    Returns:
-        (elements, scrollable_areas, all_texts)
-        - elements: 已按视觉位置排序并重新编号的元素列表
-        - scrollable_areas: 可滚动区域
-        - all_texts: 页面全部可见文本
     """
-    # Dump UI hierarchy
-    nodes = driver.ui.dump_ui_nodes()
+    try:
+        nodes = driver.ui.dump_ui_nodes()
+    except Exception as dump_exc:
+        err_msg = str(dump_exc).lower()
+        last_err = str(getattr(getattr(driver, "ui", None), "_last_dump_error", "") or "").lower()
+        is_not_idle = (
+            "ui_not_idle" in err_msg
+            or "could not get idle state" in err_msg
+            or last_err == "ui_not_idle"
+        )
+        if not (allow_ocr_fallback and is_not_idle):
+            raise
+        if fallback_meta is not None:
+            fallback_meta["ui_not_idle"] = True
+            fallback_meta["ui_source"] = "ocr_fallback"
+        try:
+            scr_bytes = driver.screen.screenshot()
+            if isinstance(scr_bytes, (bytes, bytearray)) and len(scr_bytes) >= 64:
+                if fallback_meta is not None:
+                    fallback_meta["png_bytes"] = bytes(scr_bytes)
+                ocr_elems, ocr_texts = _ocr_fallback_elements_and_texts(bytes(scr_bytes))
+                return ocr_elems, [], ocr_texts
+        except Exception:
+            pass
+        return [], [], []
 
     # Collect all visible texts
     from phone_pilot.core.ui_node import collect_ui_texts
 
     all_texts = collect_ui_texts(nodes)
+
+    # Pre-index descendant text nodes & clickable container bounds so unnamed Compose/Material
+    # clickable cards inherit their direct child TextView labels without stealing sub-buttons' labels.
+    text_bearing_nodes: list[tuple[tuple[int, int], str]] = []
+    clickable_bounds_list: list[tuple[tuple[int, int, int, int], int]] = []
+    for n_pre in nodes:
+        b_pre = n_pre.bounds_tuple()
+        if b_pre and n_pre.clickable and not n_pre.scrollable:
+            area_pre = max(1, (b_pre[2] - b_pre[0]) * (b_pre[3] - b_pre[1]))
+            clickable_bounds_list.append((b_pre, area_pre))
+        lbl_pre = _build_element_label(n_pre)
+        if lbl_pre:
+            c_pre = n_pre.center()
+            if c_pre:
+                text_bearing_nodes.append((c_pre, lbl_pre))
 
     # Build interactive elements list (with exact duplicate pruning for iOS/WDA wrapper trees)
     elements: list[dict] = []
@@ -383,6 +539,27 @@ def _collect_page_elements(
         )
         clickable_bool = bool(node.clickable)
         scrollable_bool = bool(node.scrollable)
+        if clickable_bool and not label and not scrollable_bool and bounds is not None:
+            px1, py1, px2, py2 = bounds
+            p_area = max(1, (px2 - px1) * (py2 - py1))
+            agg_parts: list[str] = []
+            for (tcx, tcy), t_lbl in text_bearing_nodes:
+                if not (px1 <= tcx <= px2 and py1 <= tcy <= py2):
+                    continue
+                if any(
+                    cb != bounds
+                    and c_area < p_area
+                    and cb[0] <= tcx <= cb[2]
+                    and cb[1] <= tcy <= cb[3]
+                    for cb, c_area in clickable_bounds_list
+                ):
+                    continue
+                if t_lbl not in agg_parts:
+                    agg_parts.append(t_lbl)
+                if len(agg_parts) >= 4:
+                    break
+            if agg_parts:
+                label = " ".join(agg_parts)[:120]
         dedup_key = (
             elem_type,
             label,
@@ -540,43 +717,72 @@ async def phone_get_page_state(
                 pass
             return []
 
-        # 2. Fetch activity, screen size, IME, window stack, and UI nodes concurrently
+        def _fetch_lock_state() -> tuple[bool, bool]:
+            try:
+                lock_fn = getattr(driver, "get_lock_state", None)
+                if callable(lock_fn):
+                    st = lock_fn()
+                    if isinstance(st, dict) and st.get("ok"):
+                        scr_on = bool(st.get("screen_on", True))
+                        kg_locked = bool(st.get("locked", False)) or st.get("screen_state") == "locked"
+                        return scr_on, kg_locked
+            except Exception:
+                pass
+            return True, False
+
+        fallback_meta: dict[str, Any] = {}
+
+        # 2. Fetch activity, screen size, IME, window stack, lock state, and UI nodes concurrently
         from concurrent.futures import ThreadPoolExecutor
 
-        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="pp-page-state") as pool:
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="pp-page-state") as pool:
             f_act = pool.submit(driver.ui.get_current_activity)
             f_size = pool.submit(_get_screen_size_cached)
             f_ime = pool.submit(_fetch_ime)
             f_wins = pool.submit(_fetch_windows)
+            f_lock = pool.submit(_fetch_lock_state)
             f_elems = pool.submit(
-                _collect_page_elements, driver, include_invisible=include_invisible
+                _collect_page_elements,
+                driver,
+                include_invisible=include_invisible,
+                allow_ocr_fallback=True,
+                fallback_meta=fallback_meta,
             )
 
             activity_info = f_act.result()
             width, height = f_size.result()
             ime_state = f_ime.result()
             window_stack = f_wins.result()
+            awake, keyguard_locked = f_lock.result()
             elements, scrollable_areas, all_texts = f_elems.result()
+
+        ui_not_idle = bool(fallback_meta.get("ui_not_idle", False))
+        ui_source = str(fallback_meta.get("ui_source") or "uia")
 
         table_id = _cache_page_elements(
             plat, serial, include_invisible, elements, scrollable_areas, all_texts
         )
 
-        # 4. Screenshot (raw and/or annotated)
+        # 4. Screenshot (raw and/or annotated; reuse fallback_meta png_bytes when already captured)
         screenshot_b64 = None
         annotated_b64 = None
         need_screenshot = include_screenshot or annotate_elements
 
-        png_bytes: bytes | None = None
+        png_bytes: bytes | None = fallback_meta.get("png_bytes")
         if need_screenshot:
             try:
-                png_bytes = driver.screen.screenshot()
+                if png_bytes is None:
+                    raw_shot = driver.screen.screenshot()
+                    if isinstance(raw_shot, (bytes, bytearray)):
+                        png_bytes = bytes(raw_shot)
                 if include_screenshot and png_bytes is not None:
                     screenshot_b64 = _encode_screenshot_b64(
                         png_bytes, compress=compress_screenshot
                     )
             except Exception:
                 pass
+
+        is_black_frame = _inspect_black_frame(png_bytes)
 
         if annotate_elements and png_bytes:
             try:
@@ -597,11 +803,25 @@ async def phone_get_page_state(
                     except Exception:
                         pass
 
-        result = {
+        diag_notes: list[str] = []
+        if not awake:
+            diag_notes.append("Display is asleep (awake=False); call phone_unlock before UI actions.")
+        if keyguard_locked:
+            diag_notes.append("Keyguard lockscreen is active (keyguard_locked=True); call phone_unlock first.")
+        if is_black_frame:
+            diag_notes.append("Screenshot is solid black (likely FLAG_SECURE protected window or display off).")
+        if ui_not_idle:
+            diag_notes.append("UIAutomator reported ui_not_idle on dynamic UI; degraded automatically to screenshot OCR fast-path.")
+
+        result: dict[str, Any] = {
             "ok": True,
             "table_id": table_id,
             "device_serial": serial,
             "platform": plat,
+            "awake": awake,
+            "keyguard_locked": keyguard_locked,
+            "is_black_frame": is_black_frame,
+            "ui_source": ui_source,
             "activity": activity_info,
             "screen": {"width": width, "height": height},
             "ime": ime_state,
@@ -613,6 +833,11 @@ async def phone_get_page_state(
             "screenshot_base64": screenshot_b64,
             "screenshot_annotated_base64": annotated_b64,
         }
+        if ui_not_idle:
+            result["ui_not_idle"] = True
+        if diag_notes:
+            result["diagnostic_hint"] = " ".join(diag_notes)
+
         if focus and focus.strip():
             from phone_pilot.core.ui.projection import project_page_state
 
@@ -620,6 +845,14 @@ async def phone_get_page_state(
             projected["table_id"] = table_id
             projected["device_serial"] = serial
             projected["platform"] = plat
+            projected["awake"] = awake
+            projected["keyguard_locked"] = keyguard_locked
+            projected["is_black_frame"] = is_black_frame
+            projected["ui_source"] = ui_source
+            if ui_not_idle:
+                projected["ui_not_idle"] = True
+            if diag_notes:
+                projected["diagnostic_hint"] = result["diagnostic_hint"]
             projected["ime"] = ime_state
             projected["windows"] = window_stack
             projected["screenshot_base64"] = screenshot_b64

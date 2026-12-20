@@ -103,9 +103,14 @@
     "name": "phone_go_recents"
   },
   {
-    "description": "点击屏幕坐标。\nTap at screen coordinates.\n\nParameters / 参数:\n    device_serial: 设备序列号 / Device serial\n    x: X 坐标（像素） / X coordinate in pixels\n    y: Y 坐标（像素） / Y coordinate in pixels\n    platform: 平台类型 / Platform type\n    wait_s: 点击后等待秒数，默认 0.15 / Wait seconds after tap, default 0.15\n\nReturns / 返回值:\n    dict: {\"ok\": True, \"x\", \"y\", \"platform\"} 或 {\"ok\": False, \"error\": str}\n",
+    "description": "点击屏幕坐标（支持像素或 0..1000 归一化网格坐标）。\nTap at screen coordinates (supports raw pixels or 0..1000 normalized grid).\n\nParameters / 参数:\n    device_serial: 设备序列号 / Device serial\n    x: X 坐标（pixels 模式为像素；norm1000 模式为 0..1000） / X coordinate\n    y: Y 坐标（pixels 模式为像素；norm1000 模式为 0..1000） / Y coordinate\n    platform: 平台类型 / Platform type\n    wait_s: 点击后等待秒数，默认 0.15 / Wait seconds after tap, default 0.15\n    coord_space: 坐标空间：\"pixels\"（默认）| \"norm1000\"（0..1000 归一化网格）/ Coordinate space\n\nReturns / 返回值:\n    dict: {\"ok\": True, \"x\", \"y\", \"platform\", ...} 或 {\"ok\": False, \"error\": str}\n",
     "inputSchema": {
       "properties": {
+        "coord_space": {
+          "default": "pixels",
+          "title": "Coord Space",
+          "type": "string"
+        },
         "device_serial": {
           "title": "Device Serial",
           "type": "string"

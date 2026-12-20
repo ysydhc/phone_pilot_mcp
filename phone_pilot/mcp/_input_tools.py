@@ -30,30 +30,55 @@ async def phone_tap(
     y: int,
     platform: str = "auto",
     wait_s: float = 0.15,
+    coord_space: str = "pixels",
 ) -> dict:
-    """点击屏幕坐标。
-    Tap at screen coordinates.
+    """点击屏幕坐标（支持像素或 0..1000 归一化网格坐标）。
+    Tap at screen coordinates (supports raw pixels or 0..1000 normalized grid).
 
     Parameters / 参数:
         device_serial: 设备序列号 / Device serial
-        x: X 坐标（像素） / X coordinate in pixels
-        y: Y 坐标（像素） / Y coordinate in pixels
+        x: X 坐标（pixels 模式为像素；norm1000 模式为 0..1000） / X coordinate
+        y: Y 坐标（pixels 模式为像素；norm1000 模式为 0..1000） / Y coordinate
         platform: 平台类型 / Platform type
         wait_s: 点击后等待秒数，默认 0.15 / Wait seconds after tap, default 0.15
+        coord_space: 坐标空间："pixels"（默认）| "norm1000"（0..1000 归一化网格）/ Coordinate space
 
     Returns / 返回值:
-        dict: {"ok": True, "x", "y", "platform"} 或 {"ok": False, "error": str}
+        dict: {"ok": True, "x", "y", "platform", ...} 或 {"ok": False, "error": str}
     """
+    space = (coord_space or "pixels").strip().lower()
+    if space not in ("pixels", "norm1000"):
+        return {
+            "ok": False,
+            "error": f"invalid coord_space: {coord_space!r} (expected 'pixels' or 'norm1000')",
+        }
     if x < 0 or y < 0:
         return {
             "ok": False,
             "error": f"invalid coordinates: x={x}, y={y} (must be >= 0)",
         }
+    if space == "norm1000" and (x > 1000 or y > 1000):
+        return {
+            "ok": False,
+            "error": f"invalid norm1000 coordinates: x={x}, y={y} (must be in 0..1000)",
+        }
 
     def _do(s, p):
-        result = get_driver(s, p).input.tap(x, y, wait_s=wait_s)
-        result["x"] = x
-        result["y"] = y
+        drv = get_driver(s, p)
+        tx, ty = int(x), int(y)
+        if space == "norm1000":
+            w, h = drv.screen.get_screen_size()
+            if w <= 0 or h <= 0:
+                return {"ok": False, "error": "failed_to_get_screen_size"}
+            tx = max(0, min(int(w) - 1, int(min(999, tx) / 1000.0 * int(w)) if tx < 1000 else int(w) - 1))
+            ty = max(0, min(int(h) - 1, int(min(999, ty) / 1000.0 * int(h)) if ty < 1000 else int(h) - 1))
+        result = drv.input.tap(tx, ty, wait_s=wait_s)
+        result["x"] = tx
+        result["y"] = ty
+        result["coord_space"] = space
+        if space == "norm1000":
+            result["norm_x"] = int(x)
+            result["norm_y"] = int(y)
         return result
 
     return await asyncio.to_thread(_with_device, _do, device_serial, platform)

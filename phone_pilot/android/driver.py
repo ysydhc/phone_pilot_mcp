@@ -27,7 +27,6 @@ from phone_pilot.android.device.utils import (
     input_keyevent,
     list_installed_packages,
     force_stop_package,
-    restart_app,
     get_current_focus,
     get_screen_size as _get_screen_size,
 )
@@ -374,6 +373,7 @@ class AndroidUIDriver:
         # find_elements 的返回类型是 list[dict]，无法在返回值里区分"没找到"
         # 和"兜底 dump 本身失败"，因此把错误信息记录在这里供上层查询。
         self._last_fallback_error: Optional[str] = None
+        self._last_dump_error: Optional[str] = None
 
     def dump_ui_hierarchy(self, *, compressed: bool = True) -> str:
         """Dump current UI hierarchy as XML.
@@ -390,7 +390,10 @@ class AndroidUIDriver:
         def _compute() -> str:
             result = dump_ui_xml(self._device_serial, compressed=compressed)
             if not result.get("ok"):
-                raise RuntimeError(f"Failed to dump UI: {result.get('error')}")
+                err_code = str(result.get("error") or "uiautomator_dump_failed")
+                self._last_dump_error = err_code
+                raise RuntimeError(f"Failed to dump UI: {err_code}")
+            self._last_dump_error = None
             return result.get("xml", "")
 
         return ui_snapshot_cache.get_or_compute(key, _compute)
@@ -709,15 +712,136 @@ class AndroidAppDriver:
         activity: Optional[str] = None,
         args: Optional[list[str]] = None,
     ) -> dict:
-        """Launch an application."""
-        component = f"{package}/{activity}" if activity else None
-        restart_app(
-            self._device_serial,
-            package=package,
-            component=component,
-            force_stop=False,
+        """Launch an application via explicit resolved activity (`am start -W -n`) and verify foreground transition."""
+        import time as _time
+        from phone_pilot.android.adb.runner import CommandRunner
+        from phone_pilot.android.device.utils import (
+            get_launcher_component_for_package,
+            pick_best_launcher_component,
         )
-        return {"ok": True, "package": package, "activity": activity}
+
+        pkg = (package or "").strip()
+        if not pkg:
+            return {"ok": False, "error": "package is required", "package": package}
+
+        resolved_component: Optional[str] = None
+        if activity and activity.strip():
+            act_s = activity.strip()
+            resolved_component = act_s if "/" in act_s else f"{pkg}/{act_s}"
+        else:
+            # 1) Direct `cmd package resolve-activity --brief <pkg>` (avoids MIUI monkey injection block)
+            proc_res = CommandRunner.run(
+                adb_prefix(self._device_serial)
+                + ["shell", "cmd", "package", "resolve-activity", "--brief", pkg],
+                check=False,
+                delay_s=0.0,
+                log_output=False,
+                silent=True,
+                timeout_s=5.0,
+            )
+            for raw_ln in (proc_res.stdout or "").splitlines():
+                ln = raw_ln.strip()
+                if (
+                    ln
+                    and "/" in ln
+                    and not ln.lower().startswith(("no activity", "priority="))
+                ):
+                    resolved_component = ln
+                    break
+            if not resolved_component:
+                resolved_component = get_launcher_component_for_package(
+                    self._device_serial, pkg
+                ) or pick_best_launcher_component(self._device_serial, pkg)
+
+        launch_method = "am_start"
+        if resolved_component:
+            proc_launch = CommandRunner.run(
+                adb_prefix(self._device_serial)
+                + ["shell", "am", "start", "-W", "-n", resolved_component],
+                check=False,
+                delay_s=0.0,
+                log_output=False,
+                timeout_s=12.0,
+            )
+        else:
+            launch_method = "monkey_fallback"
+            proc_launch = CommandRunner.run(
+                adb_prefix(self._device_serial)
+                + [
+                    "shell",
+                    "monkey",
+                    "-p",
+                    pkg,
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "1",
+                ],
+                check=False,
+                delay_s=0.0,
+                log_output=False,
+                timeout_s=12.0,
+            )
+
+        launch_out = _ensure_str(proc_launch.stdout or "").strip()
+        launch_err = _ensure_str(proc_launch.stderr or "").strip()
+        combined_low = f"{launch_out}\n{launch_err}".lower()
+        cmd_failed = (
+            proc_launch.returncode != 0
+            or "error:" in combined_low
+            or "exception" in combined_low
+            or "does not exist" in combined_low
+            or "no activities found" in combined_low
+            or "monkey aborted" in combined_low
+        )
+        if cmd_failed:
+            return {
+                "ok": False,
+                "error": f"launch_command_failed: {(launch_err or launch_out)[:300]}",
+                "package": pkg,
+                "activity": activity,
+                "component": resolved_component,
+                "method": launch_method,
+            }
+
+        allowed_overlay_pkgs = {
+            pkg,
+            "com.google.android.permissioncontroller",
+            "com.android.permissioncontroller",
+            "com.lbe.security.miui",
+        }
+        fg = get_current_focus(self._device_serial)
+        fg_pkg = (fg or {}).get("package")
+        for _ in range(3):
+            if fg_pkg in allowed_overlay_pkgs or fg_pkg is None:
+                break
+            _time.sleep(0.3)
+            fg = get_current_focus(self._device_serial)
+            fg_pkg = (fg or {}).get("package")
+
+        if fg_pkg is not None and fg_pkg not in allowed_overlay_pkgs:
+            return {
+                "ok": False,
+                "error": f"launch_foreground_mismatch: expected {pkg}, got {fg_pkg}",
+                "package": pkg,
+                "activity": activity,
+                "component": resolved_component,
+                "method": launch_method,
+                "foreground": fg,
+            }
+
+        return {
+            "ok": True,
+            "package": pkg,
+            "activity": activity
+            or (
+                resolved_component.split("/", 1)[1]
+                if resolved_component and "/" in resolved_component
+                else None
+            ),
+            "component": resolved_component,
+            "method": launch_method,
+            "foreground": fg,
+        }
 
     def force_stop(self, package: str) -> dict:
         """Force stop an application."""
@@ -857,6 +981,12 @@ class AndroidDriver:
         from phone_pilot.android.device.lock import wake_and_unlock
 
         return wake_and_unlock(self._device_serial, pin=pin)
+
+    def get_lock_state(self) -> dict:
+        """Return wakefulness and keyguard lock state summary."""
+        from phone_pilot.android.device.lock import get_device_state
+
+        return get_device_state(self._device_serial)
 
     def lock_screen(self) -> dict:
         """Lock / turn off screen."""

@@ -126,12 +126,16 @@ def get_device_state(device_serial: Optional[str]) -> dict:
     policy_text = policy_proc.stdout or ""
     showing_lock = ""
     status_bar_keyguard = ""
+    keyguard_showing = ""
     for line in policy_text.splitlines():
-        if "mShowingLockscreen" in line and not showing_lock:
-            showing_lock = line.strip()
-        if "isStatusBarKeyguard" in line and not status_bar_keyguard:
-            status_bar_keyguard = line.strip()
-        if showing_lock and status_bar_keyguard:
+        s_line = line.strip()
+        if "mShowingLockscreen" in s_line and not showing_lock:
+            showing_lock = s_line
+        if "isStatusBarKeyguard" in s_line and not status_bar_keyguard:
+            status_bar_keyguard = s_line
+        if ("mKeyguardShowing" in s_line or s_line.startswith("showing=")) and not keyguard_showing:
+            keyguard_showing = s_line
+        if showing_lock and status_bar_keyguard and keyguard_showing:
             break
 
     # 3) focus window (use `displays` to avoid matching stale `WINDOW MANAGER LAST ANR`)
@@ -150,7 +154,11 @@ def get_device_state(device_serial: Optional[str]) -> dict:
     locked = None
     if screen_on:
         locked = False
-        if "=true" in showing_lock or "=true" in status_bar_keyguard:
+        if (
+            "=true" in showing_lock
+            or "=true" in status_bar_keyguard
+            or "=true" in keyguard_showing
+        ):
             locked = True
         if "NotificationShade" in focus_line or "keyguard" in focus_line.lower():
             locked = True
@@ -388,8 +396,8 @@ def wake_and_unlock(
         "unlocked_app",
         "unlocked",
     )
-    ok = unlocked if pin2 else (unlocked or all(bool(a.get("ok")) for a in actions if isinstance(a, dict)))
-    return {
+    ok = bool(unlocked)
+    res = {
         "ok": ok,
         "device_serial": device_serial,
         "wakeup": bool(wakeup),
@@ -400,6 +408,14 @@ def wake_and_unlock(
         "device_state": state2,
         "note": "best-effort 解锁：wakeup + swipe + (optional PIN)。不支持指纹/人脸。",
     }
+    if not ok:
+        if isinstance(state2, dict) and state2.get("screen_on") is False:
+            res["error"] = "screen_still_off"
+        elif isinstance(state2, dict) and state2.get("locked") is True:
+            res["error"] = "keyguard_locked_pin_required" if not pin2 else "keyguard_still_locked"
+        else:
+            res["error"] = "unlock_failed"
+    return res
 
 
 __all__ = [

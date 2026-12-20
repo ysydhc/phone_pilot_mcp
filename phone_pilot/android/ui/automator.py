@@ -38,6 +38,29 @@ _last_keepalive_ts: dict[str, float] = {}  # serial → last keepalive epoch
 # file, so on devices that don't support tty we must NOT pay for a doomed tty
 # attempt before falling back to the file path on every dump.
 _tty_dump_supported: dict[str, bool] = {}
+_dump_file_seq: int = 0
+
+
+def _next_dump_file_path() -> str:
+    """Generate a unique remote XML path per dump so stale files are never read back."""
+    global _dump_file_seq
+    _dump_file_seq = (_dump_file_seq + 1) % 1_000_000
+    import os as _os
+
+    return f"/sdcard/window_dump_{_os.getpid()}_{_dump_file_seq}.xml"
+
+
+def _is_ui_not_idle_text(
+    stdout_text: str, stderr_text: str = "", returncode: int = 0
+) -> bool:
+    """Return True when uiautomator aborted or timed out due to continuous animations / waitForIdle."""
+    combined = f"{stdout_text or ''}\n{stderr_text or ''}".lower()
+    if returncode == 124 or "[agent] timeout after" in combined:
+        return True
+    return (
+        "could not get idle state" in combined
+        or "timeout waiting for idle" in combined
+    )
 
 
 def _get_screen_timeout(device_serial: str) -> int:
@@ -180,12 +203,16 @@ def dump_ui_xml(
             cmd1.append(flag)
         cmd1.append("/dev/tty")
         proc1 = CommandRunner.run(
-            cmd1, check=False, delay_s=0.0, log_output=False, silent=True, timeout_s=6.0
+            cmd1, check=False, delay_s=0.0, log_output=False, silent=True, timeout_s=3.2
         )
         out1 = proc1.stdout or ""
+        err1 = proc1.stderr or ""
         if isinstance(out1, bytes):
             out1 = out1.decode("utf-8", errors="replace")
+        if isinstance(err1, bytes):
+            err1 = err1.decode("utf-8", errors="replace")
         out1 = out1.strip()
+        err1 = err1.strip()
         if "<hierarchy" in out1:
             _tty_dump_supported[device_serial] = True
             idx = out1.find("<hierarchy")
@@ -195,20 +222,46 @@ def dump_ui_xml(
                 "method": "tty",
                 "returncode": proc1.returncode,
             }
-        # Probed and failed → remember so future dumps go straight to file.
+        if _is_ui_not_idle_text(out1, err1, proc1.returncode):
+            if proc1.returncode == 124:
+                CommandRunner.run(
+                    adb_prefix(device_serial) + ["shell", "pkill", "-f", "uiautomator"],
+                    check=False,
+                    delay_s=0.0,
+                    log_output=False,
+                    silent=True,
+                    timeout_s=1.5,
+                )
+            # Do NOT poison _tty_dump_supported=False on dynamic UI timeout;
+            # /dev/tty works on this device, the screen is simply not idle.
+            return {
+                "ok": False,
+                "error": "ui_not_idle",
+                "method": "tty",
+                "dump_stdout": out1[:5000],
+                "dump_stderr": err1[:2000],
+                "returncode": proc1.returncode,
+            }
+        # Probed and failed (not due to waitForIdle) → remember so future dumps go straight to file.
         _tty_dump_supported[device_serial] = False
 
-    # 2) Fallback: dump to default file path
+    # 2) Fallback: dump to a unique temporary file path so stale /sdcard/window_dump.xml is NEVER read
+    target_dump_path = _next_dump_file_path()
     cmd2 = adb_prefix(device_serial) + ["shell", "uiautomator", "dump"]
     if flag:
         cmd2.append(flag)
+    cmd2.append(target_dump_path)
     proc2 = CommandRunner.run(
-        cmd2, check=False, delay_s=0.0, log_output=False, silent=True, timeout_s=6.0
+        cmd2, check=False, delay_s=0.0, log_output=False, silent=True, timeout_s=3.5
     )
     out2 = proc2.stdout or ""
+    err2 = proc2.stderr or ""
     if isinstance(out2, bytes):
         out2 = out2.decode("utf-8", errors="replace")
+    if isinstance(err2, bytes):
+        err2 = err2.decode("utf-8", errors="replace")
     out2 = out2.strip()
+    err2 = err2.strip()
 
     if "null root node" in out2.lower():
         if force_home:
@@ -224,13 +277,65 @@ def dump_ui_xml(
             cmd2, check=False, delay_s=0.0, log_output=False, silent=True, timeout_s=6.0
         )
         out2 = proc2.stdout or ""
-    if isinstance(out2, bytes):
-        out2 = out2.decode("utf-8", errors="replace")
-    out2 = out2.strip()
-    m = _DUMP_PATH_RE.search(out2)
-    dump_path = m.group(1) if m else "/sdcard/window_dump.xml"
+        err2 = proc2.stderr or ""
+        if isinstance(out2, bytes):
+            out2 = out2.decode("utf-8", errors="replace")
+        if isinstance(err2, bytes):
+            err2 = err2.decode("utf-8", errors="replace")
+        out2 = out2.strip()
+        err2 = err2.strip()
 
-    # Read back the file contents from device
+    if _is_ui_not_idle_text(out2, err2, proc2.returncode):
+        if proc2.returncode == 124:
+            CommandRunner.run(
+                adb_prefix(device_serial) + ["shell", "pkill", "-f", "uiautomator"],
+                check=False,
+                delay_s=0.0,
+                log_output=False,
+                silent=True,
+                timeout_s=1.5,
+            )
+        CommandRunner.run(
+            adb_prefix(device_serial) + ["shell", "rm", "-f", target_dump_path],
+            check=False,
+            delay_s=0.0,
+            log_output=False,
+            silent=True,
+            timeout_s=3.0,
+        )
+        return {
+            "ok": False,
+            "error": "ui_not_idle",
+            "method": "file",
+            "dump_path": target_dump_path,
+            "dump_stdout": out2[:5000],
+            "dump_stderr": err2[:2000],
+            "returncode": proc2.returncode,
+        }
+
+    if "error:" in f"{out2}\n{err2}".lower():
+        CommandRunner.run(
+            adb_prefix(device_serial) + ["shell", "rm", "-f", target_dump_path],
+            check=False,
+            delay_s=0.0,
+            log_output=False,
+            silent=True,
+            timeout_s=3.0,
+        )
+        return {
+            "ok": False,
+            "error": "uiautomator_dump_failed",
+            "method": "file",
+            "dump_path": target_dump_path,
+            "dump_stdout": out2[:5000],
+            "dump_stderr": err2[:2000],
+            "returncode": proc2.returncode,
+        }
+
+    m = _DUMP_PATH_RE.search(out2)
+    dump_path = m.group(1) if m else target_dump_path
+
+    # Read back the file contents from device and remove temporary dump file
     proc3 = CommandRunner.run(
         adb_prefix(device_serial) + ["shell", "cat", dump_path],
         check=False,
@@ -238,6 +343,14 @@ def dump_ui_xml(
         log_output=False,
         silent=True,
         timeout_s=6.0,
+    )
+    CommandRunner.run(
+        adb_prefix(device_serial) + ["shell", "rm", "-f", dump_path],
+        check=False,
+        delay_s=0.0,
+        log_output=False,
+        silent=True,
+        timeout_s=3.0,
     )
     xml = proc3.stdout or ""
     if isinstance(xml, bytes):
