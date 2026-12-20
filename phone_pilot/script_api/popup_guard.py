@@ -259,6 +259,35 @@ DEFAULT_RULES: list[PopupRule] = [
         ],
         priority=70,
     ),
+    # 系统打开方式选择器 / System app chooser & intent resolver sheets (MIUI / AOSP)
+    PopupRule(
+        name="system_app_chooser",
+        detect_texts=[
+            "打开方式",
+            "使用以下方式打开",
+            "选择要使用的应用",
+            "Open with",
+            "Complete action using",
+            "com.android.intentresolver",
+            "com.xiaomi.mipicks",
+        ],
+        dismiss_texts=[
+            "取消",
+            "Cancel",
+            "关闭",
+            "Close",
+        ],
+        dismiss_resource_ids=[
+            "android:id/button2",
+            "miuix.stub:id/alertTitle",
+        ],
+        detect_class_names=[
+            "ResolverActivity",
+            "ChooserActivity",
+            "AppChooserActivity",
+        ],
+        priority=85,
+    ),
     # 日文常见弹窗 / Japanese common dialogs
     PopupRule(
         name="japanese_common",
@@ -368,11 +397,14 @@ class PopupGuard:
 
     # ---- 公开接口 ----
 
-    def check_and_dismiss(self) -> Optional[dict]:
+    def check_and_dismiss(self, max_rounds: int = 1) -> Optional[dict]:
         """检测并关闭弹窗 / Detect and dismiss popup.
 
         返回纠正详情 dict（供经验库学习）或 None（无弹窗）。
         Returns fix_detail dict (for experience learning) or None (no popup).
+
+        Parameters / 参数:
+            max_rounds: 最大连续关闭轮数（处理多层嵌套弹窗），默认 1 / Max dismissal rounds
 
         Returns / 返回值:
             dict: {"popup_type": str, "dismiss_text": str, "detect_method": str, ...}
@@ -381,18 +413,40 @@ class PopupGuard:
         if getattr(self._ctx, "_driver", None) is None:
             return None
 
+        rounds = max(1, int(max_rounds or 1))
+        first_result: Optional[dict] = None
+        dismissed_count = 0
+        for _ in range(rounds):
+            single = self._check_and_dismiss_once()
+            if not single:
+                break
+            dismissed_count += 1
+            if first_result is None:
+                first_result = dict(single)
+            first_result["dismissed_count"] = dismissed_count
+            first_result["dismissed"] = True
+        return first_result
+
+    def _check_and_dismiss_once(self) -> Optional[dict]:
+        """Execute a single popup detection + dismissal pass (with OCR fallback on dynamic video ads)."""
+        nodes: list[Any] = []
+        ui_not_idle = False
         try:
-            nodes = self._ctx.driver.ui.dump_ui_nodes()
-        except Exception:
-            return None
+            nodes = list(self._ctx.driver.ui.dump_ui_nodes() or [])
+        except Exception as exc:
+            err_s = str(exc).lower()
+            last_err = str(getattr(getattr(self._ctx.driver, "ui", None), "_last_dump_error", "") or "").lower()
+            ui_not_idle = "ui_not_idle" in err_s or "could not get idle state" in err_s or last_err == "ui_not_idle"
+            if not ui_not_idle:
+                return None
 
         # 1. Window 层级检测（快速路径）
         has_dialog_window = self._check_window_layer()
 
         # 2. UI 树结构分析
-        structure_info = self._analyze_ui_structure(nodes)
+        structure_info = self._analyze_ui_structure(nodes) if nodes else {"is_popup": False, "type": "", "dialog_nodes": []}
 
-        if has_dialog_window or structure_info.get("is_popup"):
+        if nodes and (has_dialog_window or structure_info.get("is_popup")):
             # 先尝试结构化关闭（resource_id）
             result = self._dismiss_by_structure(nodes, structure_info)
             if result:
@@ -408,12 +462,47 @@ class PopupGuard:
                 return result
 
         # 3. 即使结构检测未命中，也尝试文本规则（覆盖自定义弹窗）
-        if not has_dialog_window and not structure_info.get("is_popup"):
+        if nodes and not has_dialog_window and not structure_info.get("is_popup"):
             result = self._dismiss_by_rules(nodes)
             if result:
                 result["detect_method"] = "text_rule_fallback"
                 return result
 
+        # 4. 动态视频广告或自定义遮罩触发 ui_not_idle / 空节点时，走单帧 OCR 识别关闭/跳过按钮
+        if (ui_not_idle or has_dialog_window) and not nodes:
+            ocr_res = self._dismiss_by_ocr_fallback()
+            if ocr_res:
+                return ocr_res
+
+        return None
+
+    def _dismiss_by_ocr_fallback(self) -> Optional[dict]:
+        """Fallback dismissal for animated/video overlays where UIAutomator reports ui_not_idle."""
+        strict_tokens = ("跳过广告", "关闭广告", "跳过", "skip ad", "skip", "close", "dismiss")
+        try:
+            from phone_pilot.mcp._page_state_tools import _ocr_fallback_elements_and_texts
+
+            png_bytes = self._ctx.driver.screen.screenshot()
+            if not isinstance(png_bytes, (bytes, bytearray)) or len(png_bytes) < 64:
+                return None
+            ocr_elems, _ = _ocr_fallback_elements_and_texts(bytes(png_bytes))
+            for oe in ocr_elems:
+                lbl = str(oe.get("label") or "").strip()
+                lbl_low = lbl.lower()
+                if any(lbl_low == tok or (len(tok) >= 4 and tok in lbl_low) for tok in strict_tokens):
+                    c = oe.get("center") or [0, 0]
+                    cx, cy = int(c[0]), int(c[1])
+                    if cx > 0 and cy > 0:
+                        self._ctx.driver.input.tap(cx, cy)
+                        time.sleep(0.4)
+                        return {
+                            "popup_type": "dynamic_overlay_ocr",
+                            "dismiss_text": lbl,
+                            "detect_method": "ocr_fallback",
+                            "center": [cx, cy],
+                        }
+        except Exception:
+            pass
         return None
 
     def add_rule(self, rule: PopupRule) -> None:
@@ -751,11 +840,24 @@ class PopupGuard:
 _SYSTEM_HEADS_UP_WINDOW_HINTS = (
     "notificationshade",
     "headsup",
-    "statusbar",
-    "notification",
-    "systemui",
     "floatingnotification",
     "miui_notification",
+)
+
+# Pass-through decorative / system chrome windows on MIUI/HyperOS/AOSP that sit at top Z-order
+# (e.g. Xiaomi HyperOS `RoundCornerBottom` [0,1900][1080,2400]) and MUST NOT be treated as popup occluders.
+_SYSTEM_PASS_THROUGH_WINDOW_HINTS = (
+    "roundcorner",
+    "screendecoroverlay",
+    "navigationbar",
+    "statusbar",
+    "edgebackgesture",
+    "secondaryhomehandle",
+    "pipmenuview",
+    "inputmethod",
+    "wallpaper",
+    "shelldroptarget",
+    "pointerlocation",
 )
 
 _EXTERNAL_NOISE_PACKAGES = (
@@ -893,14 +995,19 @@ def inspect_window_occlusion(
     for win in windows:
         pkg = str(win.get("package") or "")
         title = str(win.get("title") or "")
+        title_low = title.lower()
         bounds = win.get("bounds")
+
+        # Skip non-blocking decorative/system chrome overlays (e.g. HyperOS RoundCornerBottom/Top, NavigationBar)
+        if any(p in title_low for p in _SYSTEM_PASS_THROUGH_WINDOW_HINTS):
+            continue
 
         # Stop once we reach the target application's own window layer
         if target_package and pkg == target_package:
             return WindowOcclusionInfo(
                 occluded=False,
-                top_window_package=top_pkg or target_package,
-                top_window_title=top_title or title,
+                top_window_package=pkg,
+                top_window_title=title,
                 windows_checked=len(windows),
             )
 
@@ -911,16 +1018,16 @@ def inspect_window_occlusion(
             covers_tap = (x1 <= tx <= x2) and (y1 <= ty <= y2)
         else:
             # If bounds unavailable on a known heads-up/system top window and tap is in top 25% region
-            if ty <= 480 and any(h in title.lower() for h in _SYSTEM_HEADS_UP_WINDOW_HINTS):
+            if ty <= 480 and any(h in title_low for h in _SYSTEM_HEADS_UP_WINDOW_HINTS):
                 covers_tap = True
 
         if not covers_tap:
             continue
 
         is_external = bool(pkg) and (not target_package or pkg != target_package)
-        is_heads_up = (
-            any(h in title.lower() for h in _SYSTEM_HEADS_UP_WINDOW_HINTS)
-            or pkg == "com.android.systemui"
+        in_top_banner_band = bounds is None or (bounds[1] <= 200 and bounds[3] <= 800)
+        is_heads_up = any(h in title_low for h in _SYSTEM_HEADS_UP_WINDOW_HINTS) or (
+            pkg == "com.android.systemui" and in_top_banner_band
         )
         if is_external or is_heads_up:
             return WindowOcclusionInfo(
@@ -1116,13 +1223,40 @@ class TwoStrikeOcclusionGuard:
                 if not dismissed and self.vlm_client is not None and hasattr(self.vlm_client, "chat_vision_json"):
                     action_name = "vlm_guided_clear"
                 elif not dismissed:
-                    dismiss_heads_up_banner(
-                        self.driver,
-                        banner_bounds=occ.occluder_bounds,
-                        serial=self.serial,
-                        runner=self.runner,
-                    )
-                    action_name = "swipe_up_external_overlay"
+                    # External non-heads-up overlay (e.g. MIUI AppChooserActivity / system sheet with spinner):
+                    # send KEYCODE_BACK safely because we verified occluder_package != target_package!
+                    back_sent = False
+                    if self.driver is not None and hasattr(self.driver, "input") and hasattr(self.driver.input, "keyevent"):
+                        try:
+                            self.driver.input.keyevent("KEYCODE_BACK")
+                            back_sent = True
+                        except Exception:
+                            back_sent = False
+                    if not back_sent and self.serial:
+                        import subprocess
+
+                        exec_fn = self.runner or subprocess.run
+                        try:
+                            proc = exec_fn(
+                                ["adb", "-s", str(self.serial), "shell", "input", "keyevent", "KEYCODE_BACK"],
+                                capture_output=True,
+                                text=True,
+                                timeout=5,
+                                check=False,
+                            )
+                            back_sent = int(getattr(proc, "returncode", 1)) == 0
+                        except Exception:
+                            back_sent = False
+                    if back_sent:
+                        action_name = "back_external_overlay"
+                    else:
+                        dismiss_heads_up_banner(
+                            self.driver,
+                            banner_bounds=occ.occluder_bounds,
+                            serial=self.serial,
+                            runner=self.runner,
+                        )
+                        action_name = "swipe_up_external_overlay"
 
             ev = {
                 "type": "ENV_NOISE_CLEARED",

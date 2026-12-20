@@ -17,7 +17,7 @@ from phone_pilot.core.ui import Box, UIElement, UIElementList
 from phone_pilot.core.log import _log as _runner_log
 
 from .context import ScriptContext
-from ._helpers import _normalize_text, _roi_from_box, _expand_ocr_langs, _box_center
+from ._helpers import _roi_from_box, _expand_ocr_langs, _box_center
 from ._ocr import (
     _ocr_find_text_boxes,
     _ocr_find_text_boxes_roi,
@@ -338,7 +338,6 @@ def find_text(
             regex = re.compile(raw_text[3:], flags=flags)
         except Exception:
             regex = None
-    norm_query = _normalize_text(raw_text, case_sensitive=bool(ocr_case_sensitive))
     ocr_langs = _expand_ocr_langs(ctx, ocr_lang)
     roi = _roi_from_box(ctx, box) if box else None
 
@@ -422,12 +421,7 @@ def find_text(
         )
 
     def _find_once(allow_ocr: bool = True) -> Optional[UIElement]:
-        if use_ocr and allow_ocr and len(norm_query) <= 2 and not exact:
-            hit = _try_ocr_first()
-            if hit:
-                return hit
-
-        # 第一优先级：精确匹配（全文相等）
+        # 第一优先级：UIA 精确匹配（全文相等，毫秒~亚秒级，绝不先阻塞在全屏 OCR）
         if not regex:
             exact_boxes = _uia_find_text_boxes(
                 ctx,

@@ -145,7 +145,7 @@
     "name": "phone_tap"
   },
   {
-    "description": "通过文本查找 UI 元素并点击（find + tap 合一）。\nFind a UI element by text and tap it.\n\nParameters / 参数:\n    device_serial: 设备序列号 / Device serial\n    text: 要查找的文本 / Text to search for\n    platform: 平台类型 / Platform type\n    match_mode: \"exact\" 精确匹配 | \"contains\" 包含匹配（默认）/ Match mode\n    index: 匹配到多个元素时点击第几个（0-based，默认 0）/ Which match to tap\n    wait_s: 点击后等待秒数，默认 0.5 / Wait seconds after tap\n    return_page_state: 点击后是否采集并返回新页面状态，默认 False / Return post-tap page state\n    wait_ms: return_page_state=True 时点击后额外等待毫秒数，默认 500 / Wait ms before post-tap page state\n\nReturns / 返回值:\n    dict: {\"ok\": True, \"text\", \"center_x\", \"center_y\", \"matched_count\", ...}\n    或 {\"ok\": False, \"error\": str}\n",
+    "description": "通过文本查找 UI 元素并点击（UIA + content-desc + 可选单次 OCR 视觉快路合一）。\nFind a UI element by text and tap it (UIA + content-desc + fast single-pass OCR fallback).\n\nParameters / 参数:\n    device_serial: 设备序列号 / Device serial\n    text: 要查找的文本 / Text to search for\n    platform: 平台类型 / Platform type\n    match_mode: \"exact\" 精确匹配 | \"contains\" 包含匹配（默认）/ Match mode\n    index: 匹配到多个元素时点击第几个（0-based，默认 0）/ Which match to tap\n    wait_s: 点击后等待秒数，默认 0.5 / Wait seconds after tap\n    return_page_state: 点击后是否采集并返回新页面状态，默认 False / Return post-tap page state\n    wait_ms: return_page_state=True 时点击后额外等待毫秒数，默认 500 / Wait ms before post-tap page state\n    ocr_fallback: UIA 未命中时是否自动启用单帧 OCR 视觉兜底（覆盖 Canvas/WebView/动态页），默认 True / Enable fast OCR fallback\n    roi: 可选局部搜索区域 [x1, y1, x2, y2]（像素）/ Optional pixel ROI [x1, y1, x2, y2]\n\nReturns / 返回值:\n    dict: {\"ok\": True, \"text\", \"center_x\", \"center_y\", \"matched_by\", \"matched_count\", ...}\n    或 {\"ok\": False, \"error\": str}\n",
     "inputSchema": {
       "properties": {
         "device_serial": {
@@ -162,6 +162,11 @@
           "title": "Match Mode",
           "type": "string"
         },
+        "ocr_fallback": {
+          "default": true,
+          "title": "Ocr Fallback",
+          "type": "boolean"
+        },
         "platform": {
           "default": "auto",
           "title": "Platform",
@@ -171,6 +176,21 @@
           "default": false,
           "title": "Return Page State",
           "type": "boolean"
+        },
+        "roi": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Roi"
         },
         "text": {
           "title": "Text",

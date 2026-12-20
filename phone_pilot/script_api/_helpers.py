@@ -220,27 +220,19 @@ def _locale_to_ocr_langs(locale: str) -> list[str]:
 
 def _expand_ocr_langs(ctx: ScriptContext, base_lang: Optional[str]) -> list[str]:
     langs: list[str] = []
-    if base_lang:
-        langs.append(normalize_ocr_lang(base_lang))
-
-    defaults = [
-        "jpn+chi_sim+eng",
-        "jpn+chi_sim",
-        "jpn+eng",
-        "chi_sim+eng",
-        "eng",
-    ]
-    for d in defaults:
-        if d not in langs:
-            langs.append(d)
+    primary = normalize_ocr_lang(base_lang)
+    if primary:
+        langs.append(primary)
 
     for loc in _device_locales_from_protocol(ctx):
         for mapped in _locale_to_ocr_langs(loc):
-            if mapped not in langs:
-                langs.append(mapped)
-            combo = "+".join([mapped, "eng"])
-            if combo not in langs:
-                langs.append(combo)
+            if mapped and mapped not in primary.split("+"):
+                combo = f"{mapped}+eng" if mapped != "eng" else "eng"
+                if combo not in langs:
+                    langs.append(combo)
+
+    if not langs:
+        langs.append("eng")
     return langs
 
 

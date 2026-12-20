@@ -91,6 +91,8 @@ def _phone_tap_text_sync(
     match_mode: str,
     index: int,
     wait_s: float,
+    ocr_fallback: bool = True,
+    roi: list[int] | None = None,
 ) -> dict:
     """Sync body for phone_tap_text (run in thread to avoid blocking event loop)."""
     if not text or not text.strip():
@@ -99,6 +101,30 @@ def _phone_tap_text_sync(
             "error": "text is required",
             "device_serial": device_serial,
         }
+    roi_tuple: tuple[int, int, int, int] | None = None
+    if roi is not None:
+        if not isinstance(roi, (list, tuple)) or len(roi) != 4:
+            return {
+                "ok": False,
+                "error": f"invalid roi: {roi!r} (expected [x1, y1, x2, y2])",
+                "device_serial": device_serial,
+            }
+        rx1, ry1, rx2, ry2 = (int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))
+        if rx2 <= rx1 or ry2 <= ry1 or rx1 < 0 or ry1 < 0:
+            return {
+                "ok": False,
+                "error": f"invalid roi bounds: {roi!r}",
+                "device_serial": device_serial,
+            }
+        roi_tuple = (rx1, ry1, rx2, ry2)
+
+    def _in_roi(el: dict) -> bool:
+        if roi_tuple is None:
+            return True
+        cx = el.get("center_x") if el.get("center_x") is not None else (el.get("center") or [0, 0])[0]
+        cy = el.get("center_y") if el.get("center_y") is not None else (el.get("center") or [0, 0])[1]
+        return roi_tuple[0] <= int(cx) <= roi_tuple[2] and roi_tuple[1] <= int(cy) <= roi_tuple[3]
+
     try:
         driver, resolved_serial, resolved_plat = _resolve_driver_and_platform(
             device_serial, platform, get_driver
@@ -113,10 +139,53 @@ def _phone_tap_text_sync(
             selector["text_contains"] = text
             desc_selector["desc_contains"] = text
 
-        elements = list(driver.ui.find_elements(selector) or [])
-        if not elements:
+        matched_by = "uia"
+        elements = [e for e in (driver.ui.find_elements(selector) or []) if _in_roi(e)]
+        last_dump_err = getattr(driver.ui, "_last_dump_error", None)
+        if not elements and last_dump_err != "ui_not_idle":
             # Jetpack Compose / Material icon-chips store visible text in content-desc
-            elements = list(driver.ui.find_elements(desc_selector) or [])
+            # (hits 500ms ui_snapshot_cache when UIA succeeded; skipped when ui_not_idle already tripped)
+            elements = [e for e in (driver.ui.find_elements(desc_selector) or []) if _in_roi(e)]
+
+        if not elements and ocr_fallback:
+            # Fast single-pass OCR fallback for Canvas / WebView / dynamic ui_not_idle pages
+            try:
+                from phone_pilot.mcp._page_state_tools import _ocr_fallback_elements_and_texts
+
+                png_bytes = driver.screen.screenshot()
+                if isinstance(png_bytes, (bytes, bytearray)) and len(png_bytes) >= 64:
+                    fast_lang = "eng" if all(ord(ch) < 128 for ch in text) else None
+                    ocr_elems, _ = _ocr_fallback_elements_and_texts(
+                        bytes(png_bytes), lang=fast_lang, roi=roi_tuple
+                    )
+                    q_low = text.strip().lower()
+                    q_nospace = "".join(q_low.split())
+                    ocr_hits: list[dict[str, Any]] = []
+                    for oe in ocr_elems:
+                        lbl = str(oe.get("label") or "").strip()
+                        lbl_low = lbl.lower()
+                        lbl_nospace = "".join(lbl_low.split())
+                        is_hit = (
+                            (lbl_low == q_low or lbl_nospace == q_nospace)
+                            if match_mode == "exact"
+                            else (q_low in lbl_low or (len(q_nospace) >= 2 and q_nospace in lbl_nospace))
+                        )
+                        if is_hit:
+                            c = oe.get("center") or [0, 0]
+                            ocr_hits.append(
+                                {
+                                    **oe,
+                                    "text": lbl,
+                                    "center_x": int(c[0]),
+                                    "center_y": int(c[1]),
+                                }
+                            )
+                    if ocr_hits:
+                        elements = ocr_hits
+                        matched_by = "ocr_fallback"
+            except Exception:
+                pass
+
         if len(elements) > 1 and index == 0:
             # Prefer clickable wrapper over non-clickable inner label at identical position
             clickable_first = [e for e in elements if e.get("clickable") is True]
@@ -130,6 +199,7 @@ def _phone_tap_text_sync(
                 "error": "element_not_found",
                 "text": text,
                 "match_mode": match_mode,
+                "ocr_fallback": ocr_fallback,
                 "device_serial": resolved_serial,
                 "platform": resolved_plat,
             }
@@ -157,6 +227,7 @@ def _phone_tap_text_sync(
             "ok": bool(tap_ok),
             "text": text,
             "match_mode": match_mode,
+            "matched_by": matched_by,
             "matched_count": len(elements),
             "index": index,
             "center_x": cx,
@@ -179,9 +250,11 @@ async def phone_tap_text(
     wait_s: float = 0.5,
     return_page_state: bool = False,
     wait_ms: int = 500,
+    ocr_fallback: bool = True,
+    roi: list[int] | None = None,
 ) -> dict:
-    """通过文本查找 UI 元素并点击（find + tap 合一）。
-    Find a UI element by text and tap it.
+    """通过文本查找 UI 元素并点击（UIA + content-desc + 可选单次 OCR 视觉快路合一）。
+    Find a UI element by text and tap it (UIA + content-desc + fast single-pass OCR fallback).
 
     Parameters / 参数:
         device_serial: 设备序列号 / Device serial
@@ -192,9 +265,11 @@ async def phone_tap_text(
         wait_s: 点击后等待秒数，默认 0.5 / Wait seconds after tap
         return_page_state: 点击后是否采集并返回新页面状态，默认 False / Return post-tap page state
         wait_ms: return_page_state=True 时点击后额外等待毫秒数，默认 500 / Wait ms before post-tap page state
+        ocr_fallback: UIA 未命中时是否自动启用单帧 OCR 视觉兜底（覆盖 Canvas/WebView/动态页），默认 True / Enable fast OCR fallback
+        roi: 可选局部搜索区域 [x1, y1, x2, y2]（像素）/ Optional pixel ROI [x1, y1, x2, y2]
 
     Returns / 返回值:
-        dict: {"ok": True, "text", "center_x", "center_y", "matched_count", ...}
+        dict: {"ok": True, "text", "center_x", "center_y", "matched_by", "matched_count", ...}
         或 {"ok": False, "error": str}
     """
     res = await asyncio.to_thread(
@@ -205,6 +280,8 @@ async def phone_tap_text(
         match_mode,
         index,
         wait_s,
+        ocr_fallback,
+        roi,
     )
     if return_page_state and res.get("ok", False):
         await asyncio.sleep(max(wait_ms, 0) / 1000.0)

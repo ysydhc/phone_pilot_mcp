@@ -85,31 +85,86 @@ def _ocr_find_text_boxes(
     if not queries:
         return []
     nq = [_norm(q) for q in queries]
+    pure_ascii_queries = all(all(ord(ch) < 128 for ch in q) for q in queries)
+    norm_lang = "eng" if (lang is None and pure_ascii_queries) else normalize_ocr_lang(lang)
+    cache_key = (norm_lang, int(psm))
     boxes = None
     img_bytes = None
+    now_ts = time.time()
     cache = getattr(ctx, "_ocr_cache", None)
+    by_key: dict[tuple[str, int], list[dict]] = {}
     if isinstance(cache, dict):
         ts = cache.get("ts")
-        if ts and (time.time() - ts) < 1.5 and cache.get("boxes"):
-            boxes = cache.get("boxes")
+        if ts and (now_ts - ts) < 1.5 and cache.get("img_bytes"):
             img_bytes = cache.get("img_bytes")
+            raw_by_key = cache.get("by_key")
+            if isinstance(raw_by_key, dict):
+                by_key = dict(raw_by_key)
+                boxes = by_key.get(cache_key)
+
+    def _downscale_for_fast_ocr(raw_png: bytes) -> tuple[bytes, float]:
+        try:
+            import io as _io
+            from PIL import Image
+
+            with Image.open(_io.BytesIO(raw_png)) as im:
+                iw, ih = im.size
+                if iw > 720:
+                    nw = 720
+                    nh = max(1, int(round(ih * (720.0 / iw))))
+                    resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
+                    buf = _io.BytesIO()
+                    im.resize((nw, nh), resample).save(buf, format="PNG", compress_level=1)
+                    return buf.getvalue(), iw / float(nw)
+        except Exception:
+            pass
+        return raw_png, 1.0
+
+    def _run_ocr_with_lang_fallback(raw_png: bytes, target_psm: int) -> list[dict]:
+        cached_hit = by_key.get((norm_lang, int(target_psm)))
+        if cached_hit is not None:
+            return cached_hit
+        work_png, scale_inv = _downscale_for_fast_ocr(raw_png)
+        try:
+            res_boxes = ocr_image(work_png, lang=norm_lang, psm=int(target_psm))
+        except Exception:
+            if norm_lang != "eng":
+                res_boxes = ocr_image(work_png, lang="eng", psm=int(target_psm))
+            else:
+                raise
+        if scale_inv != 1.0:
+            scaled_out: list[dict] = []
+            for b in res_boxes:
+                nb = dict(b)
+                bx = int(round(int(nb.get("x", 0)) * scale_inv))
+                by = int(round(int(nb.get("y", 0)) * scale_inv))
+                bw = max(1, int(round(int(nb.get("w", 0)) * scale_inv)))
+                bh = max(1, int(round(int(nb.get("h", 0)) * scale_inv)))
+                nb["x"], nb["y"], nb["w"], nb["h"] = bx, by, bw, bh
+                nb["x2"], nb["y2"] = bx + bw, by + bh
+                nb["center_x"], nb["center_y"] = bx + bw // 2, by + bh // 2
+                scaled_out.append(nb)
+            res_boxes = scaled_out
+        by_key[(norm_lang, int(target_psm))] = res_boxes
+        ctx._ocr_cache = {
+            "ts": time.time(),
+            "img_bytes": raw_png,
+            "by_key": by_key,
+            "boxes": res_boxes,
+        }
+        return res_boxes
+
     if boxes is None:
-        for _ in range(3):
+        for _ in range(2):
             try:
-                img_bytes = _take_screenshot(ctx)
-                boxes = ocr_image(
-                    img_bytes, lang=normalize_ocr_lang(lang), psm=int(psm)
-                )
-                ctx._ocr_cache = {
-                    "ts": time.time(),
-                    "boxes": boxes,
-                    "img_bytes": img_bytes,
-                }
+                if not img_bytes:
+                    img_bytes = _take_screenshot(ctx)
+                boxes = _run_ocr_with_lang_fallback(img_bytes, int(psm))
                 break
-            except Exception as e:
-                _ = e  # noqa: F841
+            except Exception:
                 boxes = None
-                time.sleep(0.15)
+                img_bytes = None
+                time.sleep(0.1)
     if boxes is None:
         return []
 
@@ -183,22 +238,31 @@ def _ocr_find_text_boxes(
             out_local = _match_boxes(combos)
             if out_local:
                 return out_local
+        if exact:
+            return []
         non_ascii_query = any(any(ord(ch) > 127 for ch in q) for q in nq)
         best = None
         best_score = 0.0
+        best_q_len = 0
         for b in items:
             txt = str(b.get("text", ""))
             t = _norm(txt)
+            if len(t) <= 1:
+                continue
             if non_ascii_query and not any(ord(ch) > 127 for ch in t):
                 continue
             for q in nq:
+                # Never fuzzy-match 1-2 char queries (prevents 50%-mismatch status-bar hallucinations like '2x' -> 'ZX')
+                if len(q) <= 2:
+                    continue
+                if len(t) > len(q) * 2 or len(q) > len(t) * 2:
+                    continue
                 score = difflib.SequenceMatcher(None, t, q).ratio()
                 if score > best_score:
                     best_score = score
                     best = b
-        threshold = (
-            0.6 if non_ascii_query else (0.45 if any(len(q) <= 2 for q in nq) else 0.6)
-        )
+                    best_q_len = len(q)
+        threshold = 0.75 if best_q_len <= 3 else 0.65
         if best is not None and best_score >= threshold:
             if "center_x" not in best or "center_y" not in best:
                 cx, cy = _box_center(best)
@@ -216,57 +280,13 @@ def _ocr_find_text_boxes(
         return []
 
     out = _process_boxes(boxes)
-    if not out and img_bytes:
-        scaled = _scale_png_bytes(img_bytes, scale=2.0)
-        if scaled:
-            try:
-                boxes2 = ocr_image(scaled, lang=normalize_ocr_lang(lang), psm=int(psm))
-                out = _process_boxes(boxes2)
-                boxes = boxes2
-            except Exception:
-                pass
-    if not out and img_bytes and any(len(q) <= 2 for q in nq):
-        for alt_psm in (7, 11, 6):
-            if int(alt_psm) == int(psm):
-                continue
-            try:
-                boxes3 = ocr_image(
-                    img_bytes, lang=normalize_ocr_lang(lang), psm=int(alt_psm)
-                )
-                out = _process_boxes(boxes3)
-                if out:
-                    break
-            except Exception:
-                pass
-            for scale in (3.0, 4.0):
-                scaled3 = _scale_png_bytes(img_bytes, scale=scale)
-                if scaled3:
-                    try:
-                        boxes4 = ocr_image(
-                            scaled3, lang=normalize_ocr_lang(lang), psm=int(alt_psm)
-                        )
-                        out = _process_boxes(boxes4)
-                        if out:
-                            break
-                    except Exception:
-                        pass
-                if out:
-                    break
-            for mode in ("gray", "thresh", "thresh_inv"):
-                pre = _preprocess_png_bytes(img_bytes, mode)
-                if not pre:
-                    continue
-                try:
-                    boxes5 = ocr_image(
-                        pre, lang=normalize_ocr_lang(lang), psm=int(alt_psm)
-                    )
-                    out = _process_boxes(boxes5)
-                    if out:
-                        break
-                except Exception:
-                    pass
-            if out:
-                break
+    if not out and img_bytes and int(psm) != 11:
+        # Single fast sparse-text retry on native screenshot (avoids 8-36s 3x/4x full-screen upscales)
+        try:
+            boxes_sparse = _run_ocr_with_lang_fallback(img_bytes, 11)
+            out = _process_boxes(boxes_sparse)
+        except Exception:
+            pass
     return out
 
 

@@ -228,8 +228,10 @@ def _build_post_action_page_state(
     tid = _cache_page_elements(
         plat, serial, include_invisible, elements, scrollable, all_texts
     )
+    pkg_name = activity.get("package") if isinstance(activity, dict) else None
     return {
         "table_id": tid,
+        "package": pkg_name,
         "activity": activity,
         "elements": elements,
         "element_count": len(elements),
@@ -326,15 +328,71 @@ def _inspect_black_frame(png_bytes: bytes | None) -> bool:
         return False
 
 
-def _ocr_fallback_elements_and_texts(png_bytes: bytes) -> tuple[list[dict], list[str]]:
-    """Build synthetic elements and visible texts from screenshot OCR when UIA fails with ui_not_idle."""
+def _ocr_fallback_elements_and_texts(
+    png_bytes: bytes,
+    *,
+    lang: str | None = None,
+    roi: tuple[int, int, int, int] | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Build synthetic elements and visible texts from screenshot OCR (supports optional ROI crop)."""
     from phone_pilot.extensions.ocr.tesseract import ocr_image
 
-    raw_boxes = [
-        b
-        for b in ocr_image(png_bytes, psm=6)
-        if str(b.get("text") or "").strip() and float(b.get("conf", 0.0)) >= 20.0
-    ]
+    ox, oy = 0, 0
+    scale_inv = 1.0
+    work_bytes = png_bytes
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            iw, ih = img.size
+            if roi is not None and len(roi) == 4:
+                rx1 = max(0, min(int(roi[0]), iw - 1))
+                ry1 = max(0, min(int(roi[1]), ih - 1))
+                rx2 = max(rx1 + 1, min(int(roi[2]), iw))
+                ry2 = max(ry1 + 1, min(int(roi[3]), ih))
+                work_img = img.crop((rx1, ry1, rx2, ry2))
+                ox, oy = rx1, ry1
+            else:
+                work_img = img
+            ww, wh = work_img.size
+            if ww > 720:
+                new_w = 720
+                new_h = max(1, int(round(wh * (720.0 / ww))))
+                scale_inv = ww / float(new_w)
+                resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
+                work_img = work_img.resize((new_w, new_h), resample)
+            if work_img is not img or scale_inv != 1.0:
+                buf = io.BytesIO()
+                work_img.save(buf, format="PNG", compress_level=1)
+                work_bytes = buf.getvalue()
+    except Exception:
+        ox, oy = 0, 0
+        scale_inv = 1.0
+
+    try:
+        ocr_boxes = ocr_image(work_bytes, lang=lang, psm=6)
+    except Exception:
+        if lang != "eng":
+            ocr_boxes = ocr_image(work_bytes, lang="eng", psm=6)
+        else:
+            raise
+
+    raw_boxes: list[dict[str, Any]] = []
+    for b in ocr_boxes:
+        if not (str(b.get("text") or "").strip() and float(b.get("conf", 0.0)) >= 20.0):
+            continue
+        nb = dict(b)
+        bx = int(round(int(nb.get("x", 0)) * scale_inv)) + ox
+        by = int(round(int(nb.get("y", 0)) * scale_inv)) + oy
+        bw = max(1, int(round(int(nb.get("w", 0)) * scale_inv)))
+        bh = max(1, int(round(int(nb.get("h", 0)) * scale_inv)))
+        nb["x"] = bx
+        nb["y"] = by
+        nb["w"] = bw
+        nb["h"] = bh
+        nb["center_x"] = bx + bw // 2
+        nb["center_y"] = by + bh // 2
+        raw_boxes.append(nb)
     if not raw_boxes:
         return [], []
 
@@ -819,11 +877,13 @@ async def phone_get_page_state(
         if ui_not_idle:
             diag_notes.append("UIAutomator reported ui_not_idle on dynamic UI; degraded automatically to screenshot OCR fast-path.")
 
+        pkg_name = activity_info.get("package") if isinstance(activity_info, dict) else None
         result: dict[str, Any] = {
             "ok": True,
             "table_id": table_id,
             "device_serial": serial,
             "platform": plat,
+            "package": pkg_name,
             "awake": awake,
             "keyguard_locked": keyguard_locked,
             "is_black_frame": is_black_frame,
@@ -851,6 +911,7 @@ async def phone_get_page_state(
             projected["table_id"] = table_id
             projected["device_serial"] = serial
             projected["platform"] = plat
+            projected["package"] = pkg_name
             projected["awake"] = awake
             projected["keyguard_locked"] = keyguard_locked
             projected["is_black_frame"] = is_black_frame

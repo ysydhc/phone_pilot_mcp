@@ -299,3 +299,150 @@ def test_round2_xml_unescape_compose_tap_text_desc_fallback_and_multiline_drift(
         }
     ]
     assert _detect_element_drift(exp_card, live_card, 0) is not None
+
+
+def test_round3_tap_text_canvas_ocr_fallback_and_roi_crop() -> None:
+    from PIL import Image
+    import io
+    from phone_pilot.mcp._input_tools import phone_tap_text
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1080, 2400), (248, 250, 252)).save(buf, format="PNG")
+    fake_png = buf.getvalue()
+
+    drv = mock.MagicMock()
+    drv.ui.find_elements.return_value = []
+    drv.screen.screenshot.return_value = fake_png
+    drv.input.tap.return_value = {"ok": True}
+
+    fake_ocr_boxes = [
+        {"text": "Claim", "x": 110, "y": 50, "w": 90, "h": 34, "conf": 93.0, "center_x": 155, "center_y": 67},
+        {"text": "Bonus", "x": 212, "y": 50, "w": 92, "h": 34, "conf": 91.0, "center_x": 258, "center_y": 67},
+    ]
+    with (
+        mock.patch("phone_pilot.mcp._input_tools._resolve_driver_and_platform", return_value=(drv, "emu-canvas", "android")),
+        mock.patch("phone_pilot.extensions.ocr.tesseract.ocr_image", return_value=fake_ocr_boxes),
+    ):
+        res = asyncio.run(
+            phone_tap_text(
+                "emu-canvas",
+                "Claim Bonus",
+                platform="android",
+                wait_s=0.0,
+                ocr_fallback=True,
+                roi=[100, 600, 600, 900],
+            )
+        )
+    assert res["ok"] is True
+    assert res["matched_by"] == "ocr_fallback"
+    # Cropped ROI origin (100, 600) + merged box [110..304, 50..84] -> center (307, 667)
+    assert res["center_x"] == 307
+    assert res["center_y"] == 667
+
+
+def test_round3_ocr_no_short_query_hallucination_and_lang_cache_isolation() -> None:
+    from phone_pilot.script_api.context import ScriptContext
+    from phone_pilot.script_api._ocr import _ocr_find_text_boxes
+
+    ctx = ScriptContext(device_serial="emu-ocr", platform="android")
+    drv = mock.MagicMock()
+    drv.screen.screenshot.return_value = b"FAKE_PNG_BYTES_FOR_CACHE"
+    ctx._driver = drv
+
+    ocr_calls: list[tuple[str, int]] = []
+
+    def _fake_ocr(_data: bytes, *, lang: str = "eng", psm: int = 6):
+        ocr_calls.append((lang, psm))
+        if lang == "eng":
+            return [{"text": "2X", "x": 240, "y": 40, "w": 36, "h": 20, "conf": 85.0, "center_x": 258, "center_y": 50}]
+        return [{"text": "立即领取", "x": 400, "y": 800, "w": 160, "h": 44, "conf": 92.0, "center_x": 480, "center_y": 822}]
+
+    with mock.patch("phone_pilot.script_api._ocr.ocr_image", side_effect=_fake_ocr):
+        # 2-char query 'ZX' MUST NOT hallucinate on '2X' (ratio=0.50) and only runs psm 6 + psm 11
+        miss = _ocr_find_text_boxes(ctx, texts=["ZX"], lang="eng", exact=False, psm=6)
+        assert miss == []
+        assert ocr_calls == [("eng", 6), ("eng", 11)]
+
+        # Second call with 'chi_sim' reuses cached screenshot (1 screenshot total!) without colliding with 'eng' boxes
+        cjk_hit = _ocr_find_text_boxes(ctx, texts=["立即领取"], lang="chi_sim", exact=False, psm=6)
+        assert len(cjk_hit) == 1
+        assert cjk_hit[0]["center_x"] == 480
+        assert drv.screen.screenshot.call_count == 1
+
+
+def test_round3_hyperos_roundcorner_passthrough_and_external_chooser_guard() -> None:
+    from phone_pilot.script_api.context import ScriptContext
+    from phone_pilot.script_api.popup_guard import (
+        PopupGuard,
+        TwoStrikeOcclusionGuard,
+        inspect_window_occlusion,
+    )
+
+    dumpsys_hyperos_with_chooser = """
+  Window #0 Window{aa11 u0 RoundCornerTop}:
+    mOwnerUid=1000 package=com.android.systemui
+    mHasSurface=true isOnScreen=true isVisible=true mHasFocus=false
+    mFrame=[0,0][1080,104]
+  Window #1 Window{bb22 u0 RoundCornerBottom}:
+    mOwnerUid=1000 package=com.android.systemui
+    mHasSurface=true isOnScreen=true isVisible=true mHasFocus=false
+    mFrame=[0,1900][1080,2400]
+  Window #2 Window{cc33 u0 com.vendor.chooser/com.vendor.chooser.AppChooserActivity}:
+    mOwnerUid=10120 package=com.vendor.chooser
+    mHasSurface=true isOnScreen=true isVisible=true mHasFocus=true
+    mFrame=[0,1200][1080,2400]
+  Window #3 Window{dd44 u0 com.example.target/com.example.target.MainActivity}:
+    mOwnerUid=10255 package=com.example.target
+    mHasSurface=true isOnScreen=true isVisible=true mHasFocus=false
+    mFrame=[0,0][1080,2400]
+"""
+    occ = inspect_window_occlusion(
+        "emu-hyperos",
+        "com.example.target",
+        (350, 2000),
+        dumpsys_output=dumpsys_hyperos_with_chooser,
+    )
+    assert occ.occluded is True
+    assert occ.occluder_package == "com.vendor.chooser"
+    assert occ.is_heads_up_banner is False
+
+    drv = mock.MagicMock()
+    drv.ui.dump_ui_nodes.return_value = [
+        UINode(text="Getting app info…", bounds="[200,1600][880,1700]", clickable=False, class_name="android.widget.TextView")
+    ]
+    ctx = ScriptContext(device_serial="emu-hyperos", platform="android")
+    ctx._driver = drv
+    pg = PopupGuard(ctx)
+    guard = TwoStrikeOcclusionGuard(
+        serial="emu-hyperos",
+        target_package="com.example.target",
+        driver=drv,
+        popup_guard=pg,
+    )
+    assert guard.record_no_progress_tap((350, 2000), dumpsys_output=dumpsys_hyperos_with_chooser)["decision"] == "CONTINUE"
+    s2 = guard.record_no_progress_tap((350, 2000), dumpsys_output=dumpsys_hyperos_with_chooser)
+    assert s2["decision"] == "CLEARED_RETRY"
+    assert s2["event"]["occluder"] == "com.vendor.chooser"
+    assert s2["event"]["action"] == "back_external_overlay"
+    drv.input.keyevent.assert_called_once_with("KEYCODE_BACK")
+
+    # Video ad ui_not_idle -> PopupGuard OCR fallback taps 'Skip Ad'
+    drv_video = mock.MagicMock()
+    drv_video.ui.dump_ui_nodes.side_effect = RuntimeError("ui_not_idle: could not get idle state")
+    drv_video.ui._last_dump_error = "ui_not_idle"
+    drv_video.screen.screenshot.return_value = b"X" * 128
+    ctx_v = ScriptContext(device_serial="emu-video", platform="android")
+    ctx_v._driver = drv_video
+    pg_v = PopupGuard(ctx_v)
+    with (
+        mock.patch.object(pg_v, "_check_window_layer", return_value=False),
+        mock.patch(
+            "phone_pilot.mcp._page_state_tools._ocr_fallback_elements_and_texts",
+            return_value=([{"label": "Skip Ad", "center": [960, 140]}], ["Skip Ad"]),
+        ),
+        mock.patch("time.sleep", return_value=None),
+    ):
+        dismissed = pg_v.check_and_dismiss(max_rounds=1)
+    assert dismissed is not None
+    assert dismissed["detect_method"] == "ocr_fallback"
+    drv_video.input.tap.assert_called_once_with(960, 140)
