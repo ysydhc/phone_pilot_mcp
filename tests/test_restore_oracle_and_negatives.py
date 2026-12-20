@@ -464,3 +464,114 @@ def test_r5_tc02_stale_cross_platform_actions_healed_and_top_level_subcases_extr
     assert "show_fault_guards" in sub_names and "debug_env" in sub_names
     assert any("失败归因: show_fault_guards assertion mismatch" in item["line"] for item in sc["timeline_logs"])
 
+
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    import struct
+    import zlib
+
+    crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+
+def _build_raw_png(
+    *,
+    ihdr_payload: bytes,
+    idat_payloads: list[bytes],
+    extra_before_idat: list[tuple[bytes, bytes]] | None = None,
+    iend_payload: bytes = b"",
+) -> bytes:
+    out = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr_payload)]
+    for k, p in extra_before_idat or []:
+        out.append(_png_chunk(k, p))
+    for p in idat_payloads:
+        out.append(_png_chunk(b"IDAT", p))
+    out.append(_png_chunk(b"IEND", iend_payload))
+    return b"".join(out)
+
+
+def test_validate_png_stdlib_streaming_ihdr_idat_and_no_cv2_import():
+    """Verify `_validate_png` catches bad IHDR/deflate/scanlines with valid CRCs and never imports `cv2`."""
+    import struct
+    import subprocess
+    import sys
+    import zlib
+
+    # 1) Valid standard RGB, Indexed (PLTE), and Adam7 interlaced PNGs pass
+    valid_ihdr = struct.pack(">IIBBBBB", 4, 3, 8, 2, 0, 0, 0)
+    raw_scanlines = (b"\x00" + b"\x10\x20\x30" * 4) * 3
+    valid_png = _build_raw_png(ihdr_payload=valid_ihdr, idat_payloads=[zlib.compress(raw_scanlines)])
+    _validate_png(valid_png)
+
+    idx_ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 3, 0, 0, 0)
+    idx_png = _build_raw_png(
+        ihdr_payload=idx_ihdr,
+        extra_before_idat=[(b"PLTE", b"\x00\x00\x00\xff\xff\xff")],
+        idat_payloads=[zlib.compress(b"\x00\x00\x01\x00\x01\x00")],
+    )
+    _validate_png(idx_png)
+
+    # Adam7 4x4 RGB: pass1(1x1), pass4(1x1), pass5(2x1), pass6(2x2), pass7(4x2)
+    adam7_ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 1)
+    adam7_bytes = (1 * 4) + (1 * 4) + (1 * 7) + (2 * 7) + (2 * 13)
+    adam7_png = _build_raw_png(
+        ihdr_payload=adam7_ihdr,
+        idat_payloads=[zlib.compress(b"\x00" * adam7_bytes)],
+    )
+    _validate_png(adam7_png)
+
+    # 2) Negative cases with VALID chunk CRC32s that MUST raise SceneError("evidence_failed")
+    bad_cases = [
+        # Zero width
+        _build_raw_png(
+            ihdr_payload=struct.pack(">IIBBBBB", 0, 3, 8, 2, 0, 0, 0),
+            idat_payloads=[zlib.compress(b"\x00")],
+        ),
+        # Zero height
+        _build_raw_png(
+            ihdr_payload=struct.pack(">IIBBBBB", 4, 0, 8, 2, 0, 0, 0),
+            idat_payloads=[zlib.compress(b"\x00")],
+        ),
+        # Wrong IHDR length (12 bytes instead of 13)
+        _build_raw_png(ihdr_payload=b"\x00" * 12, idat_payloads=[zlib.compress(raw_scanlines)]),
+        # Invalid color_type=2 with bit_depth=4
+        _build_raw_png(
+            ihdr_payload=struct.pack(">IIBBBBB", 4, 3, 4, 2, 0, 0, 0),
+            idat_payloads=[zlib.compress(raw_scanlines)],
+        ),
+        # Invalid interlace=2
+        _build_raw_png(
+            ihdr_payload=struct.pack(">IIBBBBB", 4, 3, 8, 2, 0, 0, 2),
+            idat_payloads=[zlib.compress(raw_scanlines)],
+        ),
+        # Corrupted deflate payload inside IDAT (valid CRC32!)
+        _build_raw_png(ihdr_payload=valid_ihdr, idat_payloads=[b"\x78\x9c\xff\xff\x00\x01bad_deflate"]),
+        # Truncated decompressed scanline bytes (valid zlib stream & valid CRC32!)
+        _build_raw_png(ihdr_payload=valid_ihdr, idat_payloads=[zlib.compress(raw_scanlines[:-3])]),
+        # Extra decompressed scanline bytes beyond IHDR dimensions
+        _build_raw_png(ihdr_payload=valid_ihdr, idat_payloads=[zlib.compress(raw_scanlines + b"\x00")]),
+        # Invalid PNG filter type byte (9 > 4) on first scanline
+        _build_raw_png(
+            ihdr_payload=valid_ihdr,
+            idat_payloads=[zlib.compress(b"\x09" + raw_scanlines[1:])],
+        ),
+        # Indexed color_type=3 missing PLTE chunk
+        _build_raw_png(ihdr_payload=idx_ihdr, idat_payloads=[zlib.compress(b"\x00\x00\x01\x00\x01\x00")]),
+        # Empty IDAT chunk
+        _build_raw_png(ihdr_payload=valid_ihdr, idat_payloads=[b""]),
+    ]
+    for idx, bad_png in enumerate(bad_cases):
+        with pytest.raises(SceneError, match=".*") as exc_info:
+            _validate_png(bad_png)
+        assert exc_info.value.code == "evidence_failed", f"Case {idx} had unexpected code"
+
+    # 3) Subprocess isolation check: `_validate_png` does NOT import `cv2` or `numpy`
+    repo_root = str(Path(__file__).resolve().parents[1])
+    sub_code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from phone_pilot.core.scene_restore import _validate_png; "
+        "_validate_png(bytes.fromhex(sys.argv[2])); "
+        "assert 'cv2' not in sys.modules and 'numpy' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", sub_code, repo_root, valid_png.hex()], check=True)
+
+

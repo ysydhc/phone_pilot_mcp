@@ -540,3 +540,176 @@ def test_render_diff_coverage_html_default_closed_hunks_and_uncov_context_filter
     assert 'id="fcard-0-L20" data-near-uncov="0"' in sparse_html
 
 
+def _pack_macho_slice(*, is_64: bool, endian: str, section_names: list[bytes]) -> bytes:
+    import struct
+
+    magic = 0xFEEDFACF if is_64 else 0xFEEDFACE
+    lc_seg = 0x19 if is_64 else 0x1
+    nsects = len(section_names)
+    if is_64:
+        cmdsize = 72 + 80 * nsects
+        hdr = struct.pack(f"{endian}IIIIIIII", magic, 0x0100000C, 0, 0x2, 1, cmdsize, 0, 0)
+        seg = struct.pack(
+            f"{endian}II16sQQQQiiII",
+            lc_seg,
+            cmdsize,
+            b"__TEXT".ljust(16, b"\x00"),
+            0x100000000,
+            65536,
+            0,
+            65536,
+            7,
+            5,
+            nsects,
+            0,
+        )
+        sects = b"".join(
+            struct.pack(
+                f"{endian}16s16sQQIIIIIIII",
+                s[:16].ljust(16, b"\x00"),
+                b"__LLVM_COV".ljust(16, b"\x00"),
+                0,
+                64,
+                4096,
+                4,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            for s in section_names
+        )
+    else:
+        cmdsize = 56 + 68 * nsects
+        hdr = struct.pack(f"{endian}IIIIIII", magic, 0x7, 0, 0x2, 1, cmdsize, 0)
+        seg = struct.pack(
+            f"{endian}II16sIIIIiiII",
+            lc_seg,
+            cmdsize,
+            b"__TEXT".ljust(16, b"\x00"),
+            0x1000,
+            65536,
+            0,
+            65536,
+            7,
+            5,
+            nsects,
+            0,
+        )
+        sects = b"".join(
+            struct.pack(
+                f"{endian}16s16sIIIIIIIII",
+                s[:16].ljust(16, b"\x00"),
+                b"__LLVM_COV".ljust(16, b"\x00"),
+                0,
+                64,
+                4096,
+                4,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            for s in section_names
+        )
+    return hdr + seg + sects + (b"\x00" * 512)
+
+
+def test_macho_covmap_header_parser_thin_fat_mmap_and_low_heap(tmp_path: Path, monkeypatch):
+    """Verify 64/32-bit LE/BE Mach-O, Universal Fat slices, mmap fallback, and <32KB heap on 100MB+ Mach-O."""
+    import struct
+    import tracemalloc
+
+    from phone_pilot.core.diff_coverage import _macho_has_llvm_covmap
+
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda self: (_ for _ in ()).throw(AssertionError("read_bytes forbidden in _macho_has_llvm_covmap")),
+    )
+
+    # 1) 64-bit & 32-bit, little-endian & big-endian thin Mach-O slices
+    for is_64 in (True, False):
+        for endian in ("<", ">"):
+            cov_p = tmp_path / f"macho_{64 if is_64 else 32}_{'le' if endian == '<' else 'be'}_cov.bin"
+            cov_p.write_bytes(_pack_macho_slice(is_64=is_64, endian=endian, section_names=[b"__text", b"__llvm_covfun"]))
+            assert _macho_has_llvm_covmap(cov_p) is True
+
+            plain_p = tmp_path / f"macho_{64 if is_64 else 32}_{'le' if endian == '<' else 'be'}_plain.bin"
+            plain_p.write_bytes(_pack_macho_slice(is_64=is_64, endian=endian, section_names=[b"__text", b"__const"]))
+            assert _macho_has_llvm_covmap(plain_p) is False
+
+    # 2) Universal Fat Binary (`FAT_MAGIC` big-endian & `FAT_CIGAM` little-endian) with 2 slices
+    slice_plain = _pack_macho_slice(is_64=True, endian="<", section_names=[b"__text"])
+    slice_cov = _pack_macho_slice(is_64=True, endian="<", section_names=[b"__text", b"__llvm_covmap"])
+    off1 = 4096
+    off2 = 8192
+    for fat_endian, fat_name in ((">", "fat_be"), ("<", "fat_le")):
+        fat_hdr = struct.pack(
+            f"{fat_endian}II",
+            0xCAFEBABE,
+            2,
+        ) + struct.pack(
+            f"{fat_endian}IIIII",
+            0x01000007,
+            3,
+            off1,
+            len(slice_plain),
+            12,
+        ) + struct.pack(
+            f"{fat_endian}IIIII",
+            0x0100000C,
+            0,
+            off2,
+            len(slice_cov),
+            12,
+        )
+        blob = bytearray(off2 + len(slice_cov))
+        blob[: len(fat_hdr)] = fat_hdr
+        blob[off1 : off1 + len(slice_plain)] = slice_plain
+        blob[off2 : off2 + len(slice_cov)] = slice_cov
+        fat_p = tmp_path / f"{fat_name}.bin"
+        fat_p.write_bytes(bytes(blob))
+        assert _macho_has_llvm_covmap(fat_p) is True
+
+    # 3) Non-Mach-O / Java `.class` (`0xCAFEBABE` + major version 55) falls back to read-only mmap
+    java_cls = tmp_path / "Fake.class"
+    java_cls.write_bytes(b"\xca\xfe\xba\xbe\x00\x00\x00\x37_not_a_fat_binary")
+    assert _macho_has_llvm_covmap(java_cls) is False
+
+    non_macho_cov = tmp_path / "custom_blob.bin"
+    non_macho_cov.write_bytes(b"CUSTOM_ARCHIVE\x00__llvm_covmap\x00")
+    assert _macho_has_llvm_covmap(non_macho_cov) is True
+
+    # 4) 104 MB Mach-O binary: peak Python heap allocation MUST stay strictly < 32 KB
+    big_uninst = tmp_path / "big_104mb_uninst.bin"
+    hdr_blob = _pack_macho_slice(is_64=True, endian="<", section_names=[b"__text", b"__data"])
+    with big_uninst.open("wb") as f:
+        f.write(hdr_blob)
+        f.truncate(104 * 1024 * 1024)
+
+    big_inst = tmp_path / "big_104mb_inst.bin"
+    hdr_cov_blob = _pack_macho_slice(is_64=True, endian="<", section_names=[b"__text", b"__llvm_covmap"])
+    with big_inst.open("wb") as f:
+        f.write(hdr_cov_blob)
+        f.truncate(104 * 1024 * 1024)
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        assert _macho_has_llvm_covmap(big_uninst) is False
+        _, peak_u = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        assert _macho_has_llvm_covmap(big_inst) is True
+        _, peak_i = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_u < 32 * 1024, f"Expected <32KB heap peak, got {peak_u} bytes"
+    assert peak_i < 32 * 1024, f"Expected <32KB heap peak, got {peak_i} bytes"
+
+
+

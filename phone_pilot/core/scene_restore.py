@@ -890,54 +890,181 @@ def _apk_preflight(data, package, digest):
         ) from error
 
 
+_VALID_PNG_DEPTHS = {
+    0: (1, 2, 4, 8, 16),
+    2: (8, 16),
+    3: (1, 2, 4, 8),
+    4: (8, 16),
+    6: (8, 16),
+}
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_ADAM7_PASSES = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+_MAX_PNG_RAW_BYTES = 256 * 1024 * 1024
+_PNG_STREAM_SLICE = 65536
+
+
 def _validate_png(png):
     import struct
     import zlib
 
     _require(
-        png.startswith(b"\x89PNG\r\n\x1a\n"), "evidence_failed", "Invalid PNG signature"
-    )
-    offset = 8
-    chunks = []
-    while offset < len(png):
-        _require(offset + 12 <= len(png), "evidence_failed", "Truncated PNG")
-        size = struct.unpack(">I", png[offset : offset + 4])[0]
-        end = offset + 12 + size
-        _require(end <= len(png), "evidence_failed", "Truncated PNG chunk")
-        kind = png[offset + 4 : offset + 8]
-        payload = png[offset + 8 : offset + 8 + size]
-        checksum = struct.unpack(">I", png[offset + 8 + size : end])[0]
-        _require(
-            zlib.crc32(kind + payload) & 0xFFFFFFFF == checksum,
-            "evidence_failed",
-            "PNG CRC mismatch",
-        )
-        chunks.append(kind)
-        offset = end
-    _require(
-        chunks and chunks[0] == b"IHDR" and b"IDAT" in chunks and chunks[-1] == b"IEND",
+        isinstance(png, (bytes, bytearray, memoryview)),
         "evidence_failed",
-        "Incomplete PNG image",
+        "Invalid PNG buffer type",
     )
-    try:
-        import cv2
-        import numpy as np
+    mv = memoryview(png)
+    total_len = len(mv)
+    _require(
+        total_len >= 8 and mv[:8].tobytes() == b"\x89PNG\r\n\x1a\n",
+        "evidence_failed",
+        "Invalid PNG signature",
+    )
 
-        image = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    offset = 8
+    saw_ihdr = False
+    saw_plte = False
+    saw_iend = False
+    idat_state = 0  # 0: before IDAT, 1: inside consecutive IDATs, 2: after IDATs
+    idat_compressed_bytes = 0
+    color_type = 0
+    expected_raw_bytes = 0
+    decompressed_bytes = 0
+    checked_first_filter = False
+    decomp = zlib.decompressobj()
+
+    try:
+        while offset < total_len:
+            _require(not saw_iend, "evidence_failed", "Trailing bytes after PNG IEND")
+            _require(offset + 12 <= total_len, "evidence_failed", "Truncated PNG")
+            size = struct.unpack_from(">I", mv, offset)[0]
+            end = offset + 12 + size
+            _require(end <= total_len, "evidence_failed", "Truncated PNG chunk")
+            kind = mv[offset + 4 : offset + 8].tobytes()
+            checksum = struct.unpack_from(">I", mv, offset + 8 + size)[0]
+            _require(
+                zlib.crc32(mv[offset + 4 : offset + 8 + size]) & 0xFFFFFFFF == checksum,
+                "evidence_failed",
+                "PNG CRC mismatch",
+            )
+
+            if not saw_ihdr:
+                _require(kind == b"IHDR", "evidence_failed", "First PNG chunk must be IHDR")
+                _require(size == 13, "evidence_failed", "Invalid PNG IHDR length")
+                (
+                    width,
+                    height,
+                    bit_depth,
+                    color_type,
+                    compression,
+                    filter_method,
+                    interlace,
+                ) = struct.unpack_from(">IIBBBBB", mv, offset + 8)
+                _require(
+                    0 < width <= 0x7FFFFFFF and 0 < height <= 0x7FFFFFFF,
+                    "evidence_failed",
+                    "Invalid PNG dimensions",
+                )
+                _require(
+                    compression == 0
+                    and filter_method == 0
+                    and interlace in (0, 1)
+                    and bit_depth in _VALID_PNG_DEPTHS.get(color_type, ()),
+                    "evidence_failed",
+                    "Invalid PNG IHDR parameters",
+                )
+                bpp = _PNG_CHANNELS[color_type] * bit_depth
+                if interlace == 0:
+                    expected_raw_bytes = height * (1 + (width * bpp + 7) // 8)
+                else:
+                    expected_raw_bytes = 0
+                    for x0, y0, dx, dy in _ADAM7_PASSES:
+                        if width > x0 and height > y0:
+                            pw = (width - x0 + dx - 1) // dx
+                            ph = (height - y0 + dy - 1) // dy
+                            expected_raw_bytes += ph * (1 + (pw * bpp + 7) // 8)
+                _require(
+                    0 < expected_raw_bytes <= _MAX_PNG_RAW_BYTES,
+                    "evidence_failed",
+                    "PNG uncompressed payload exceeds safety limit",
+                )
+                saw_ihdr = True
+            elif kind == b"IHDR":
+                raise SceneError("evidence_failed", "Duplicate PNG IHDR chunk")
+            elif kind == b"PLTE":
+                _require(
+                    idat_state == 0 and not saw_plte and 0 < size <= 768 and size % 3 == 0,
+                    "evidence_failed",
+                    "Invalid PNG PLTE chunk",
+                )
+                saw_plte = True
+            elif kind == b"IDAT":
+                _require(
+                    idat_state in (0, 1),
+                    "evidence_failed",
+                    "Non-consecutive PNG IDAT chunk",
+                )
+                if color_type == 3:
+                    _require(saw_plte, "evidence_failed", "Indexed PNG missing PLTE before IDAT")
+                idat_state = 1
+                if size > 0:
+                    idat_compressed_bytes += size
+                    buf = mv[offset + 8 : offset + 8 + size]
+                    while buf:
+                        out = decomp.decompress(buf, _PNG_STREAM_SLICE)
+                        if out:
+                            if not checked_first_filter:
+                                _require(
+                                    out[0] <= 4,
+                                    "evidence_failed",
+                                    "Invalid PNG scanline filter",
+                                )
+                                checked_first_filter = True
+                            decompressed_bytes += len(out)
+                            _require(
+                                decompressed_bytes <= expected_raw_bytes,
+                                "evidence_failed",
+                                "PNG IDAT stream exceeds IHDR size",
+                            )
+                        buf = decomp.unconsumed_tail
+            else:
+                if idat_state == 1:
+                    idat_state = 2
+                if kind == b"IEND":
+                    _require(size == 0, "evidence_failed", "Invalid PNG IEND length")
+                    saw_iend = True
+
+            offset = end
+
         _require(
-            image is not None
-            and image.size > 0
-            and image.shape[0] > 0
-            and image.shape[1] > 0,
+            saw_ihdr and idat_compressed_bytes > 0 and saw_iend,
+            "evidence_failed",
+            "Incomplete PNG image",
+        )
+        flushed = decomp.flush()
+        if flushed:
+            if not checked_first_filter:
+                _require(flushed[0] <= 4, "evidence_failed", "Invalid PNG scanline filter")
+                checked_first_filter = True
+            decompressed_bytes += len(flushed)
+        _require(
+            decomp.eof and not decomp.unused_data and decompressed_bytes == expected_raw_bytes,
             "evidence_failed",
             "PNG decode failed",
         )
     except SceneError:
         raise
+    except zlib.error as error:
+        raise SceneError("evidence_failed", "PNG deflate stream corrupted") from error
     except Exception as error:
-        raise SceneError(
-            "evidence_failed", "PNG decoder unavailable or failed"
-        ) from error
+        raise SceneError("evidence_failed", "PNG validation failed") from error
 
 
 def inspect_png_non_blank(png_bytes: bytes) -> dict:

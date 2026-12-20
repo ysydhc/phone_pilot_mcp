@@ -15,9 +15,11 @@ import dataclasses
 import datetime as dt
 import html as _html
 import json
+import mmap
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import urllib.error
@@ -121,14 +123,159 @@ def is_test_source_path(rel_path: str) -> bool:
     return any(pat.match(fname) for pat in _TEST_FILE_PATTERNS)
 
 
+_MACHO_THIN_MAGICS: dict[bytes, tuple[str, bool]] = {
+    b"\xcf\xfa\xed\xfe": ("<", True),   # MH_MAGIC_64 (64-bit little-endian)
+    b"\xfe\xed\xfa\xcf": (">", True),   # MH_CIGAM_64 (64-bit big-endian)
+    b"\xce\xfa\xed\xfe": ("<", False),  # MH_MAGIC    (32-bit little-endian)
+    b"\xfe\xed\xfa\xce": (">", False),  # MH_CIGAM    (32-bit big-endian)
+}
+_MACHO_FAT_MAGICS: dict[bytes, tuple[str, bool]] = {
+    b"\xca\xfe\xba\xbe": (">", False),  # FAT_MAGIC    (32-bit universal header)
+    b"\xbe\xba\xfe\xca": ("<", False),  # FAT_CIGAM    (byte-swapped 32-bit universal)
+    b"\xca\xfe\xba\xbf": (">", True),   # FAT_MAGIC_64 (64-bit universal header)
+    b"\xbf\xba\xfe\xca": ("<", True),   # FAT_CIGAM_64 (byte-swapped 64-bit universal)
+}
+_LC_SEGMENT = 0x1
+_LC_SEGMENT_64 = 0x19
+_MAX_MACHO_CMDS_BYTES = 4 * 1024 * 1024
+_MAX_FAT_ARCHES = 32
+_LLVM_COV_SECTIONS = (b"__llvm_covmap", b"__llvm_covfun")
+
+
+def _macho_slice_has_llvm_covmap(f: Any, slice_offset: int, slice_size: int) -> bool | None:
+    """Inspect a thin Mach-O slice's load commands for LLVM coverage sections.
+
+    Returns True/False when the slice has a structurally valid Mach-O header and
+    load command table, or None when non-standard/truncated so caller can fallback.
+    """
+    if slice_size < 28:
+        return None
+    f.seek(slice_offset)
+    magic = f.read(4)
+    spec = _MACHO_THIN_MAGICS.get(magic)
+    if spec is None:
+        return None
+    endian, is_64 = spec
+    hdr_size = 32 if is_64 else 28
+    if slice_size < hdr_size:
+        return None
+    hdr_rest = f.read(hdr_size - 4)
+    if len(hdr_rest) != hdr_size - 4:
+        return None
+    ncmds, sizeofcmds = struct.unpack_from(f"{endian}II", hdr_rest, 12)
+    if (
+        ncmds == 0
+        or sizeofcmds == 0
+        or sizeofcmds > _MAX_MACHO_CMDS_BYTES
+        or hdr_size + sizeofcmds > slice_size
+    ):
+        return None
+    cmds_buf = f.read(sizeofcmds)
+    if len(cmds_buf) != sizeofcmds:
+        return None
+
+    pos = 0
+    saw_segment = False
+    for _ in range(ncmds):
+        if pos + 8 > sizeofcmds:
+            return None
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", cmds_buf, pos)
+        if cmdsize < 8 or pos + cmdsize > sizeofcmds:
+            return None
+        if is_64 and cmd == _LC_SEGMENT_64:
+            if cmdsize < 72:
+                return None
+            nsects = struct.unpack_from(f"{endian}I", cmds_buf, pos + 64)[0]
+            if 72 + nsects * 80 > cmdsize:
+                return None
+            saw_segment = True
+            sec_off = pos + 72
+            for _ in range(nsects):
+                sect_name = cmds_buf[sec_off : sec_off + 16].split(b"\x00", 1)[0]
+                if sect_name in _LLVM_COV_SECTIONS:
+                    return True
+                sec_off += 80
+        elif (not is_64) and cmd == _LC_SEGMENT:
+            if cmdsize < 56:
+                return None
+            nsects = struct.unpack_from(f"{endian}I", cmds_buf, pos + 48)[0]
+            if 56 + nsects * 68 > cmdsize:
+                return None
+            saw_segment = True
+            sec_off = pos + 56
+            for _ in range(nsects):
+                sect_name = cmds_buf[sec_off : sec_off + 16].split(b"\x00", 1)[0]
+                if sect_name in _LLVM_COV_SECTIONS:
+                    return True
+                sec_off += 68
+        pos += cmdsize
+
+    if pos != sizeofcmds or not saw_segment:
+        return None
+    return False
+
+
+def _parse_macho_covmap(f: Any, file_size: int) -> bool | None:
+    """Parse thin or Universal Fat Mach-O headers without reading section bodies."""
+    if file_size < 8:
+        return None
+    f.seek(0)
+    magic = f.read(4)
+    if magic in _MACHO_THIN_MAGICS:
+        return _macho_slice_has_llvm_covmap(f, 0, file_size)
+
+    fat_spec = _MACHO_FAT_MAGICS.get(magic)
+    if fat_spec is None:
+        return None
+    fat_endian, is_fat64 = fat_spec
+    raw_n = f.read(4)
+    if len(raw_n) != 4:
+        return None
+    nfat_arch = struct.unpack(f"{fat_endian}I", raw_n)[0]
+    if nfat_arch == 0 or nfat_arch > _MAX_FAT_ARCHES:
+        return None
+    entry_size = 32 if is_fat64 else 20
+    table_end = 8 + nfat_arch * entry_size
+    if table_end > file_size:
+        return None
+    arch_table = f.read(nfat_arch * entry_size)
+    if len(arch_table) != nfat_arch * entry_size:
+        return None
+
+    slices: list[tuple[int, int]] = []
+    for i in range(nfat_arch):
+        if is_fat64:
+            _, _, s_off, s_size, _, _ = struct.unpack_from(f"{fat_endian}IIQQII", arch_table, i * 32)
+        else:
+            _, _, s_off, s_size, _ = struct.unpack_from(f"{fat_endian}IIIII", arch_table, i * 20)
+        if s_off < table_end or s_size == 0 or s_off + s_size > file_size:
+            return None
+        slices.append((s_off, s_size))
+
+    for s_off, s_size in slices:
+        slice_res = _macho_slice_has_llvm_covmap(f, s_off, s_size)
+        if slice_res is None:
+            return None
+        if slice_res:
+            return True
+    return False
+
+
 def _macho_has_llvm_covmap(path: Path) -> bool:
-    """Fast binary check (`<5ms`) verifying Mach-O contains Clang source-based coverage mapping."""
+    """Fast binary check (`<1ms`, `<32KB` heap) verifying Mach-O contains Clang coverage mapping."""
     try:
-        if not path.is_file() or path.stat().st_size == 0:
+        if not path.is_file():
             return False
-        data = path.read_bytes()
-        return (b"__llvm_covmap" in data) or (b"__llvm_covfun" in data)
-    except OSError:
+        file_size = path.stat().st_size
+        if file_size == 0:
+            return False
+        with path.open("rb") as f:
+            parsed = _parse_macho_covmap(f, file_size)
+            if parsed is not None:
+                return parsed
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                return (mm.find(b"__llvm_covmap") != -1) or (mm.find(b"__llvm_covfun") != -1)
+    except (OSError, ValueError):
         return False
 
 
