@@ -12,6 +12,7 @@ It works best when the target element exposes `text` or `content-desc` (accessib
 from __future__ import annotations
 
 import hashlib
+import html
 import re
 import time as _time
 from dataclasses import dataclass, asdict
@@ -379,13 +380,19 @@ _NODE_TAG_RE = re.compile(r"<node\b[^>]*>")
 _ATTR_PAIR_RE = re.compile(r'\b([A-Za-z0-9_:-]+)="([^"]*)"')
 
 
+def _clean_xml_val(val: Optional[str]) -> Optional[str]:
+    if not val:
+        return None
+    unesc = html.unescape(val).replace("\xa0", " ").replace("\u202f", " ")
+    return unesc if unesc != "" else None
+
+
 def _attr(xml: str, key: str) -> Optional[str]:
     """Extract attribute value from XML tag."""
     m = re.search(rf'\b{re.escape(key)}="([^"]*)"', xml)
     if not m:
         return None
-    val = m.group(1)
-    return val if val != "" else None
+    return _clean_xml_val(m.group(1))
 
 
 def _parse_bool_val(v: Optional[str]) -> bool | None:
@@ -414,12 +421,12 @@ def parse_uiautomator_nodes(xml: str) -> list[UINode]:
         scrollable = None if not sc else (sc.strip().lower() == "true")
         nodes.append(
             UINode(
-                package=attrs.get("package") or None,
-                text=attrs.get("text") or None,
-                content_desc=attrs.get("content-desc") or None,
-                hint=attrs.get("hint-text") or attrs.get("hint") or None,
-                resource_id=attrs.get("resource-id") or None,
-                class_name=attrs.get("class") or None,
+                package=_clean_xml_val(attrs.get("package")),
+                text=_clean_xml_val(attrs.get("text")),
+                content_desc=_clean_xml_val(attrs.get("content-desc")),
+                hint=_clean_xml_val(attrs.get("hint-text") or attrs.get("hint")),
+                resource_id=_clean_xml_val(attrs.get("resource-id")),
+                class_name=_clean_xml_val(attrs.get("class")),
                 bounds=attrs.get("bounds") or None,
                 clickable=_parse_bool_val(attrs.get("clickable")),
                 enabled=_parse_bool_val(attrs.get("enabled")),

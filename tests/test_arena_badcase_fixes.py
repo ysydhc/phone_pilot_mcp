@@ -243,3 +243,59 @@ def test_unnamed_clickable_card_child_text_aggregation_drift_and_norm1000_tap() 
 
     assert tap_ok["ok"] is True and tap_ok["x"] == 540 and tap_ok["y"] == 600
     assert tap_oob["ok"] is False and "0..1000" in tap_oob["error"]
+
+
+def test_round2_xml_unescape_compose_tap_text_desc_fallback_and_multiline_drift() -> None:
+    xml_raw = (
+        '<hierarchy><node index="0" text="What&#39;s new" '
+        'content-desc="Device Info: System &amp; CPU Info&#10;Star rating: 4.8&#10;1\u202fCr+" '
+        'class="android.view.View" clickable="true" bounds="[0,400][1080,720]" /></hierarchy>'
+    )
+    nodes = automator.parse_uiautomator_nodes(xml_raw)
+    assert len(nodes) == 1
+    assert nodes[0].text == "What's new"
+    assert nodes[0].content_desc is not None
+    assert "System & CPU Info\nStar rating: 4.8\n1 Cr+" in nodes[0].content_desc
+
+    # Compose content-desc fallback in phone_tap_text + clickable wrapper priority
+    drv = mock.MagicMock()
+
+    def _find(sel):
+        if "text" in sel or "text_contains" in sel:
+            return []
+        if sel.get("desc_contains") == "Rating":
+            return [
+                {"center_x": 607, "center_y": 336, "clickable": False, "content_desc": "Rating"},
+                {"center_x": 607, "center_y": 336, "clickable": True, "content_desc": "Rating"},
+            ]
+        return []
+
+    drv.ui.find_elements.side_effect = _find
+    drv.input.tap.return_value = {"ok": True}
+    with (
+        mock.patch("phone_pilot.mcp._input_tools._resolve_driver_and_platform", return_value=(drv, "emu-gp", "android")),
+    ):
+        from phone_pilot.mcp._input_tools import phone_tap_text
+
+        res_tap = asyncio.run(phone_tap_text("emu-gp", "Rating", platform="android", wait_s=0.0))
+    assert res_tap["ok"] is True
+    assert res_tap["element"]["clickable"] is True
+
+    # Multi-line Compose card keeps identical first-line title while badge text refreshes -> NOT stale
+    exp_card = {
+        "type": "view",
+        "label": "[Device Info: System & CPU Info\nStar rating: 4.8\n1 Cr+]",
+        "center": [540, 560],
+        "bounds": [0, 400, 1080, 720],
+        "clickable": True,
+    }
+    live_card = [
+        {
+            "type": "view",
+            "label": "[Device Info: System & CPU Info\nStar rating: 4.9\n1 Cr+]",
+            "center": [540, 562],
+            "bounds": [0, 402, 1080, 722],
+            "clickable": True,
+        }
+    ]
+    assert _detect_element_drift(exp_card, live_card, 0) is not None

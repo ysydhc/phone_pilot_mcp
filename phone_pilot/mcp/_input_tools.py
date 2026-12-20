@@ -105,12 +105,24 @@ def _phone_tap_text_sync(
         )
 
         selector: dict[str, Any] = {}
+        desc_selector: dict[str, Any] = {}
         if match_mode == "exact":
             selector["text"] = text
+            desc_selector["desc"] = text
         else:
             selector["text_contains"] = text
+            desc_selector["desc_contains"] = text
 
-        elements = driver.ui.find_elements(selector)
+        elements = list(driver.ui.find_elements(selector) or [])
+        if not elements:
+            # Jetpack Compose / Material icon-chips store visible text in content-desc
+            elements = list(driver.ui.find_elements(desc_selector) or [])
+        if len(elements) > 1 and index == 0:
+            # Prefer clickable wrapper over non-clickable inner label at identical position
+            clickable_first = [e for e in elements if e.get("clickable") is True]
+            if clickable_first:
+                rest = [e for e in elements if e.get("clickable") is not True]
+                elements = clickable_first + rest
 
         if not elements:
             return {

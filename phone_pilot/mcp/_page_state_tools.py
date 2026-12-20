@@ -108,9 +108,13 @@ def _detect_element_drift(expected: dict[str, Any], live_elements: list[dict[str
         if exp_rid and cand_rid and cand_rid != exp_rid:
             return False
         # Never allow a non-empty label to silently mutate into a DIFFERENT non-empty label
-        # (e.g. "Skip Ad" -> "Install Now" at the same coordinates).
+        # (e.g. "Skip Ad" -> "Install Now" at the same coordinates), EXCEPT when multi-line
+        # Compose card descriptions keep the exact same first-line title at stationary bounds.
         if exp_label and cand_label and cand_label != exp_label:
-            return False
+            exp_head = exp_label.strip("[]").splitlines()[0].strip() if "\n" in exp_label else ""
+            cand_head = cand_label.strip("[]").splitlines()[0].strip() if "\n" in cand_label else ""
+            if not (exp_head and exp_head == cand_head and _bounds_stationary(cand, 24.0)):
+                return False
         # Stationary unnamed container/icon (or newly aggregated child text on the exact same bounds)
         if (not exp_label or not cand_label) and _bounds_stationary(cand):
             if bool(cand.get("clickable")) == exp_clickable:
@@ -118,8 +122,6 @@ def _detect_element_drift(expected: dict[str, Any], live_elements: list[dict[str
         if str(cand.get("type") or "") != exp_type:
             return False
         if exp_rid and cand_rid != exp_rid:
-            return False
-        if exp_label and cand_label != exp_label:
             return False
         c_pt = cand.get("center") or [0, 0]
         if abs(float(c_pt[0]) - float(exp_center[0])) > tol_px or abs(float(c_pt[1]) - float(exp_center[1])) > tol_px:
@@ -554,8 +556,12 @@ def _collect_page_elements(
                     for cb, c_area in clickable_bounds_list
                 ):
                     continue
-                if t_lbl not in agg_parts:
-                    agg_parts.append(t_lbl)
+                norm_t = t_lbl[1:-1].strip() if (t_lbl.startswith("[") and t_lbl.endswith("]")) else t_lbl.strip()
+                if norm_t and all(
+                    norm_t != (p[1:-1].strip() if (p.startswith("[") and p.endswith("]")) else p.strip())
+                    for p in agg_parts
+                ):
+                    agg_parts.append(norm_t)
                 if len(agg_parts) >= 4:
                     break
             if agg_parts:
