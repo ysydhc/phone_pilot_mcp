@@ -140,12 +140,17 @@ def _phone_tap_text_sync(
             desc_selector["desc_contains"] = text
 
         matched_by = "uia"
-        elements = [e for e in (driver.ui.find_elements(selector) or []) if _in_roi(e)]
-        last_dump_err = getattr(driver.ui, "_last_dump_error", None)
-        if not elements and last_dump_err != "ui_not_idle":
-            # Jetpack Compose / Material icon-chips store visible text in content-desc
-            # (hits 500ms ui_snapshot_cache when UIA succeeded; skipped when ui_not_idle already tripped)
-            elements = [e for e in (driver.ui.find_elements(desc_selector) or []) if _in_roi(e)]
+        elements: list[dict[str, Any]] = []
+        try:
+            elements = [e for e in (driver.ui.find_elements(selector) or []) if _in_roi(e)]
+            last_dump_err = getattr(driver.ui, "_last_dump_error", None)
+            if not elements and last_dump_err != "ui_not_idle":
+                # Jetpack Compose / Material icon-chips store visible text in content-desc
+                elements = [e for e in (driver.ui.find_elements(desc_selector) or []) if _in_roi(e)]
+        except Exception as ui_exc:
+            if not ocr_fallback:
+                raise ui_exc
+            elements = []
 
         if not elements and ocr_fallback:
             # Fast single-pass OCR fallback for Canvas / WebView / dynamic ui_not_idle pages

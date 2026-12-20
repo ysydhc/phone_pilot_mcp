@@ -355,9 +355,9 @@ def _ocr_fallback_elements_and_texts(
             else:
                 work_img = img
             ww, wh = work_img.size
-            if ww > 720:
-                new_w = 720
-                new_h = max(1, int(round(wh * (720.0 / ww))))
+            if ww > 1080:
+                new_w = 1080
+                new_h = max(1, int(round(wh * (1080.0 / ww))))
                 scale_inv = ww / float(new_w)
                 resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
                 work_img = work_img.resize((new_w, new_h), resample)
@@ -509,8 +509,12 @@ def _collect_page_elements(
     # clickable cards inherit their direct child TextView labels without stealing sub-buttons' labels.
     text_bearing_nodes: list[tuple[tuple[int, int], str]] = []
     clickable_bounds_list: list[tuple[tuple[int, int, int, int], int]] = []
+    webview_bounds_list: list[tuple[int, int, int, int]] = []
     for n_pre in nodes:
         b_pre = n_pre.bounds_tuple()
+        cn_pre = (n_pre.class_name or "").lower()
+        if b_pre and "webview" in cn_pre:
+            webview_bounds_list.append(b_pre)
         if b_pre and n_pre.clickable and not n_pre.scrollable:
             area_pre = max(1, (b_pre[2] - b_pre[0]) * (b_pre[3] - b_pre[1]))
             clickable_bounds_list.append((b_pre, area_pre))
@@ -649,6 +653,13 @@ def _collect_page_elements(
         rid_low = rid.lower() if rid else ""
         if any(k in cn_low or (rid_low and k in rid_low) for k in _DIALOG_KEYWORDS):
             elem_dict["layer"] = "dialog"
+        if rid_low in ("url_bar", "location_bar", "search_box_text", "mozac_browser_toolbar_url_view"):
+            elem_dict["role"] = "address_bar"
+        elif webview_bounds_list and elem_type != "webview" and any(
+            wb[0] <= center[0] <= wb[2] and wb[1] <= center[1] <= wb[3]
+            for wb in webview_bounds_list
+        ):
+            elem_dict["in_webview"] = True
         elements.append(elem_dict)
 
     # Sort elements by visual position (top-to-bottom, left-to-right)

@@ -127,9 +127,7 @@ def _normalize_focus_patterns(focus: str | Sequence[str]) -> tuple[str, list[re.
         except re.error:
             regexes.append(re.compile(re.escape(part), re.IGNORECASE))
         for tok in re.split(r"[\s_\-/.,:;]+", part.lower()):
-            if tok and len(tok) >= 2:
-                tokens.append(tok)
-            elif tok:
+            if tok and (len(tok) >= 2 or ord(tok[0]) > 127):
                 tokens.append(tok)
     return focus_query, regexes, tokens
 
@@ -246,6 +244,7 @@ def project_page_state(
     is_focused = bool(focus_query) and preset_mode not in {"all", "*"}
 
     scores: dict[int, float] = {}
+    focus_miss = False
     if is_focused:
         matched_positions: list[int] = []
         for pos, elem in enumerate(pruned_elements):
@@ -256,6 +255,13 @@ def project_page_state(
             if sc > 0.0:
                 scores[pos] = sc
                 matched_positions.append(pos)
+        if not scores and pruned_elements and max_elements > 0:
+            focus_miss = True
+            for pos, elem in enumerate(pruned_elements):
+                if elem.get("clickable") or (elem.get("label") or "").strip():
+                    scores[pos] = 0.2
+                    if len(scores) >= min(8, max_elements):
+                        break
 
         # For actionable/navigation presets, promote labeled child elements inside clickable row containers
         if preset_mode in {"actionable", "interactive", "navigation", "nav"} and matched_positions:
@@ -350,6 +356,8 @@ def project_page_state(
         "total_elements_before": total_before,
         "compression_ratio": 0.0,
     }
+    if focus_miss:
+        result["focus_miss"] = True
 
     if not compact:
         if "screenshot_base64" in page_state:

@@ -109,9 +109,9 @@ def _ocr_find_text_boxes(
 
             with Image.open(_io.BytesIO(raw_png)) as im:
                 iw, ih = im.size
-                if iw > 720:
-                    nw = 720
-                    nh = max(1, int(round(ih * (720.0 / iw))))
+                if iw > 1080:
+                    nw = 1080
+                    nh = max(1, int(round(ih * (1080.0 / iw))))
                     resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
                     buf = _io.BytesIO()
                     im.resize((nw, nh), resample).save(buf, format="PNG", compress_level=1)

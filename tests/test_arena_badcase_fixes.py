@@ -311,7 +311,7 @@ def test_round3_tap_text_canvas_ocr_fallback_and_roi_crop() -> None:
     fake_png = buf.getvalue()
 
     drv = mock.MagicMock()
-    drv.ui.find_elements.return_value = []
+    drv.ui.find_elements.side_effect = RuntimeError("Failed to dump UI: ui_not_idle")
     drv.screen.screenshot.return_value = fake_png
     drv.input.tap.return_value = {"ok": True}
 
@@ -446,3 +446,58 @@ def test_round3_hyperos_roundcorner_passthrough_and_external_chooser_guard() -> 
     assert dismissed is not None
     assert dismissed["detect_method"] == "ocr_fallback"
     drv_video.input.tap.assert_called_once_with(960, 140)
+
+
+def test_round5_webview_vs_address_bar_tagging_and_focus_projection_fallback() -> None:
+    from phone_pilot.core.ui.projection import project_page_state
+
+    drv = mock.MagicMock()
+    drv.ui.dump_ui_nodes.return_value = [
+        UINode(
+            text="127.0.0.1:18925/chaos_verify.html",
+            resource_id="com.android.chrome:id/url_bar",
+            bounds="[140,110][880,210]",
+            clickable=True,
+            focusable=True,
+            class_name="android.widget.EditText",
+        ),
+        UINode(
+            text="",
+            bounds="[0,240][1080,2280]",
+            clickable=False,
+            scrollable=True,
+            class_name="android.webkit.WebView",
+        ),
+        UINode(
+            text="",
+            hint="DeviceOS",
+            resource_id="ver_in",
+            bounds="[60,420][960,520]",
+            clickable=True,
+            focusable=True,
+            class_name="android.widget.EditText",
+        ),
+    ]
+    elems, _, _ = _collect_page_elements(drv, include_invisible=False)
+    omnibox = next(e for e in elems if e["resource_id"] == "url_bar")
+    web_in = next(e for e in elems if e["resource_id"] == "ver_in")
+    assert omnibox.get("role") == "address_bar"
+    assert "in_webview" not in omnibox
+    assert web_in.get("in_webview") is True
+
+    # Focus projection: 'CPU-Z' must NOT pollute tokens with single ASCII 'z', and total focus miss returns fallback elements
+    ps_raw = {
+        "ok": True,
+        "activity": {"package": "com.android.vending", "activity": ".AssetBrowserActivity"},
+        "screen": {"width": 1080, "height": 2400},
+        "elements": [
+            {"index": 0, "type": "text", "label": "Size 4.2 MB", "center": [200, 400], "bounds": [40, 380, 360, 420], "clickable": False},
+            {"index": 1, "type": "button", "label": "打开", "center": [800, 600], "bounds": [640, 560, 960, 640], "clickable": True},
+        ],
+        "scrollable_areas": [],
+        "all_texts": ["Size 4.2 MB", "打开"],
+    }
+    proj = project_page_state(ps_raw, focus="CPU-Z", max_elements=10, compact=True)
+    # Neither 'Size 4.2 MB' nor '打开' matches 'CPU-Z' ('z' in 'Size' is NOT a token match!), so focus_miss fallback kicks in!
+    assert proj.get("focus_miss") is True
+    assert len(proj["elements"]) >= 1
