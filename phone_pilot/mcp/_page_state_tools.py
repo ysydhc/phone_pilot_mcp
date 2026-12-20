@@ -878,6 +878,18 @@ async def phone_get_page_state(
                     except Exception:
                         pass
 
+        act_cls = (
+            str((activity_info or {}).get("activity") or "").lower()
+            if isinstance(activity_info, dict)
+            else ""
+        )
+        is_ad_interstitial = any(
+            k in act_cls for k in ("adactivity", "interstitial", "appopenad", "fullscreenvideo")
+        ) or any(
+            "aclk?sa=" in str(t) or "app-interstitial-slot" in str(t)
+            for t in (all_texts or [])
+        )
+
         diag_notes: list[str] = []
         if not awake:
             diag_notes.append("Display is asleep (awake=False); call phone_unlock before UI actions.")
@@ -885,6 +897,8 @@ async def phone_get_page_state(
             diag_notes.append("Keyguard lockscreen is active (keyguard_locked=True); call phone_unlock first.")
         if is_black_frame:
             diag_notes.append("Screenshot is solid black (likely FLAG_SECURE protected window or display off).")
+        if is_ad_interstitial:
+            diag_notes.append("Full-screen ad interstitial active (is_ad_interstitial=True); call phone_dismiss_popup or phone_go_back.")
         if ui_not_idle:
             diag_notes.append("UIAutomator reported ui_not_idle on dynamic UI; degraded automatically to screenshot OCR fast-path.")
 
@@ -898,6 +912,7 @@ async def phone_get_page_state(
             "awake": awake,
             "keyguard_locked": keyguard_locked,
             "is_black_frame": is_black_frame,
+            "is_ad_interstitial": is_ad_interstitial,
             "ui_source": ui_source,
             "activity": activity_info,
             "screen": {"width": width, "height": height},
@@ -926,6 +941,7 @@ async def phone_get_page_state(
             projected["awake"] = awake
             projected["keyguard_locked"] = keyguard_locked
             projected["is_black_frame"] = is_black_frame
+            projected["is_ad_interstitial"] = is_ad_interstitial
             projected["ui_source"] = ui_source
             if ui_not_idle:
                 projected["ui_not_idle"] = True

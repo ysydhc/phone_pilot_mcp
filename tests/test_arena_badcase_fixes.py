@@ -501,3 +501,36 @@ def test_round5_webview_vs_address_bar_tagging_and_focus_projection_fallback() -
     # Neither 'Size 4.2 MB' nor '打开' matches 'CPU-Z' ('z' in 'Size' is NOT a token match!), so focus_miss fallback kicks in!
     assert proj.get("focus_miss") is True
     assert len(proj["elements"]) >= 1
+
+
+def test_round6_admob_interstitial_detection_and_popup_guard_corner_or_back_dismiss() -> None:
+    from phone_pilot.script_api.context import ScriptContext
+    from phone_pilot.script_api.popup_guard import PopupGuard
+
+    drv = mock.MagicMock()
+    drv.ui.get_current_activity.return_value = {
+        "package": "com.example.sysinfo",
+        "activity": "com.google.android.gms.ads.AdActivity",
+    }
+    drv.screen.get_screen_size.return_value = (1080, 2400)
+    # Simulate AdMob 5s countdown: first dump has no close button yet, second dump unlocks '×'
+    drv.ui.dump_ui_nodes.side_effect = [
+        [UINode(text="aclk?sa=l&ai=SAMPLE_AD_URL", bounds="[0,0][1080,2400]", clickable=True, class_name="android.webkit.WebView")],
+        [
+            UINode(text="aclk?sa=l&ai=SAMPLE_AD_URL", bounds="[0,0][1080,2400]", clickable=True, class_name="android.webkit.WebView"),
+            UINode(text="×", bounds="[960,90][1050,180]", clickable=True, class_name="android.widget.Button"),
+        ],
+    ]
+    drv.screen.screenshot.return_value = b""
+    ctx = ScriptContext(device_serial="emu-ad", platform="android")
+    ctx._driver = drv
+    pg = PopupGuard(ctx)
+    with (
+        mock.patch.object(pg, "_check_window_layer", return_value=False),
+        mock.patch("time.sleep", return_value=None),
+    ):
+        res = pg.check_and_dismiss(max_rounds=1)
+    assert res is not None
+    assert res["popup_type"] == "ad_interstitial"
+    assert res["detect_method"] == "ad_activity_close"
+    drv.input.tap.assert_called_once_with(1005, 135)

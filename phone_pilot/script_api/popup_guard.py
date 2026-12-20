@@ -233,6 +233,8 @@ DEFAULT_RULES: list[PopupRule] = [
             "Skip",
             "跳过",
             "閉じる",
+            "スキップ",
+            "広告を閉じる",
             "キャンセル",
         ],
         priority=60,
@@ -468,11 +470,111 @@ class PopupGuard:
                 result["detect_method"] = "text_rule_fallback"
                 return result
 
-        # 4. 动态视频广告或自定义遮罩触发 ui_not_idle / 空节点时，走单帧 OCR 识别关闭/跳过按钮
+        # 4. 全屏插屏广告（AdActivity / Interstitial / AdMob WebView `aclk?sa=`）角标 [×] 或 Back 兜底关闭
+        ad_res = self._dismiss_ad_interstitial(nodes)
+        if ad_res:
+            return ad_res
+
+        # 5. 动态视频广告或自定义遮罩触发 ui_not_idle / 空节点时，走单帧 OCR 识别关闭/跳过按钮
         if (ui_not_idle or has_dialog_window) and not nodes:
             ocr_res = self._dismiss_by_ocr_fallback()
             if ocr_res:
                 return ocr_res
+
+        return None
+
+    def _dismiss_ad_interstitial(self, nodes: Sequence["UINode"]) -> Optional[dict]:
+        """Detect and dismiss full-screen in-app ad interstitials (e.g. AdMob `AdActivity` / `aclk?sa=`)."""
+        act_cls = ""
+        try:
+            act_info = self._ctx.driver.ui.get_current_activity()
+            if isinstance(act_info, dict):
+                act_cls = str(act_info.get("activity") or "").lower()
+        except Exception:
+            act_cls = ""
+
+        has_ad_activity = any(
+            k in act_cls for k in ("adactivity", "interstitial", "appopenad", "fullscreenvideo")
+        )
+        has_ad_dom = any(
+            "aclk?sa=" in str(getattr(n, "text", "") or "")
+            or "app-interstitial-slot" in str(getattr(n, "resource_id", "") or "")
+            for n in nodes
+        )
+        if not (has_ad_activity or has_ad_dom):
+            return None
+
+        # 1) Only tap explicit close/skip labels/descriptions/glyphs (NEVER tap arbitrary corner images like AdChoices [i] or app icon!).
+        # AdMob interstitials often gate the Close/Skip button behind a ~3-5s countdown after cold start; poll briefly if still counting down.
+        close_keywords = (
+            "close",
+            "skip",
+            "dismiss",
+            "关闭",
+            "跳过",
+            "閉じる",
+            "スキップ",
+        )
+        close_glyphs = ("×", "✕", "✖", "╳")
+
+        cur_nodes = list(nodes)
+        for attempt in range(3):
+            for n in cur_nodes:
+                c = n.center() if hasattr(n, "center") else None
+                if not c:
+                    continue
+                nt = str(getattr(n, "text", "") or "").strip()
+                nd = str(getattr(n, "content_desc", "") or "").strip()
+                rid = str(getattr(n, "resource_id", "") or "").strip().lower()
+                comb_low = f"{nt} {nd}".lower()
+                is_explicit_close = (
+                    nt in close_glyphs
+                    or nd in close_glyphs
+                    or any(kw in comb_low for kw in close_keywords)
+                    or any(rk in rid for rk in ("close", "skip", "dismiss", "btn_skip"))
+                )
+                if is_explicit_close and "aclk?sa=" not in nt:
+                    try:
+                        self._ctx.driver.input.tap(int(c[0]), int(c[1]))
+                        time.sleep(0.5)
+                        return {
+                            "popup_type": "ad_interstitial",
+                            "dismiss_text": nt or nd or rid or "close",
+                            "detect_method": "ad_activity_close",
+                            "center": [int(c[0]), int(c[1])],
+                        }
+                    except Exception:
+                        pass
+
+            ocr_res = self._dismiss_by_ocr_fallback()
+            if ocr_res:
+                return ocr_res
+
+            # Try KEYCODE_BACK; if AdMob countdown blocks Back, wait 1.8s for Close button to unlock and re-dump!
+            try:
+                if hasattr(self._ctx.driver, "go_back"):
+                    self._ctx.driver.go_back()
+                else:
+                    self._ctx.driver.input.keyevent("KEYCODE_BACK")
+            except Exception:
+                pass
+            time.sleep(1.5 if attempt < 2 else 0.5)
+            try:
+                post_act = self._ctx.driver.ui.get_current_activity()
+                post_cls = str((post_act or {}).get("activity") or "").lower() if isinstance(post_act, dict) else ""
+                if post_cls and not any(k in post_cls for k in ("adactivity", "interstitial", "appopenad", "fullscreenvideo")):
+                    return {
+                        "popup_type": "ad_interstitial",
+                        "dismiss_text": "KEYCODE_BACK",
+                        "detect_method": "ad_activity_back",
+                    }
+                if attempt < 2:
+                    from phone_pilot.core import ui_snapshot_cache
+
+                    ui_snapshot_cache.invalidate()
+                    cur_nodes = list(self._ctx.driver.ui.dump_ui_nodes() or [])
+            except Exception:
+                break
 
         return None
 
