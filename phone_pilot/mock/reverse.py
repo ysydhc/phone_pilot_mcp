@@ -15,10 +15,30 @@ import re
 import subprocess
 from typing import Callable, Optional
 
-from phone_pilot.android.adb.runner import CommandRunner
-from phone_pilot.android.adb.utils import adb_prefix
-from phone_pilot.harmony.hdc.runner import HdcCommandRunner
-from phone_pilot.harmony.hdc.utils import hdc_prefix
+_LAZY_REVERSE_DEPS: dict[str, tuple[str, str]] = {
+    "CommandRunner": ("phone_pilot.android.adb.runner", "CommandRunner"),
+    "adb_prefix": ("phone_pilot.android.adb.utils", "adb_prefix"),
+    "HdcCommandRunner": ("phone_pilot.harmony.hdc.runner", "HdcCommandRunner"),
+    "hdc_prefix": ("phone_pilot.harmony.hdc.utils", "hdc_prefix"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_REVERSE_DEPS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod = importlib.import_module(target[0])
+    val = getattr(mod, target[1])
+    globals()[name] = val
+    return val
+
+
+def _rev_dep(name: str):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +67,9 @@ class ReverseManager:
         if runner is not None:
             self._runner = runner
         elif self._platform == "harmony":
-            self._runner = HdcCommandRunner.run
+            self._runner = _rev_dep("HdcCommandRunner").run
         else:
-            self._runner = CommandRunner.run
+            self._runner = _rev_dep("CommandRunner").run
 
     @property
     def _noop(self) -> bool:
@@ -110,24 +130,26 @@ class ReverseManager:
         try:
             tcp_spec = f"tcp:{port}"
             if self._platform == "harmony":
+                hpfx = _rev_dep("hdc_prefix")(self._serial)
                 # Corner-case guard: silently remove any pre-existing mapping.
                 self._runner(
-                    hdc_prefix(self._serial) + ["fport", "rm", tcp_spec, tcp_spec],
+                    hpfx + ["fport", "rm", tcp_spec, tcp_spec],
                     check=False,
                 )
                 # Establish the tunnel.
                 self._runner(
-                    hdc_prefix(self._serial) + ["rport", tcp_spec, tcp_spec],
+                    hpfx + ["rport", tcp_spec, tcp_spec],
                 )
             else:
+                apfx = _rev_dep("adb_prefix")(self._serial)
                 # Corner-case guard: silently remove any pre-existing mapping.
                 self._runner(
-                    adb_prefix(self._serial) + ["reverse", "--remove", tcp_spec],
+                    apfx + ["reverse", "--remove", tcp_spec],
                     check=False,
                 )
                 # Establish the tunnel.
                 self._runner(
-                    adb_prefix(self._serial) + ["reverse", tcp_spec, tcp_spec],
+                    apfx + ["reverse", tcp_spec, tcp_spec],
                 )
             return {"ok": True}
         except Exception as exc:
@@ -144,11 +166,13 @@ class ReverseManager:
             tcp_spec = f"tcp:{port}"
             if self._platform == "harmony":
                 self._runner(
-                    hdc_prefix(self._serial) + ["fport", "rm", tcp_spec, tcp_spec],
+                    _rev_dep("hdc_prefix")(self._serial)
+                    + ["fport", "rm", tcp_spec, tcp_spec],
                 )
             else:
                 self._runner(
-                    adb_prefix(self._serial) + ["reverse", "--remove", tcp_spec],
+                    _rev_dep("adb_prefix")(self._serial)
+                    + ["reverse", "--remove", tcp_spec],
                 )
             return {"ok": True}
         except Exception as exc:
@@ -163,6 +187,7 @@ class ReverseManager:
             return {"ok": True, "noop": True, "platform": self._platform}
         try:
             if self._platform == "harmony":
+                hpfx = _rev_dep("hdc_prefix")(self._serial)
                 ports: list[int] = []
                 for line in self.list():
                     match = re.search(r"tcp:(\d+)", line)
@@ -174,7 +199,7 @@ class ReverseManager:
                         token = line.strip().split()[0] if line.strip() else ""
                         if token:
                             self._runner(
-                                hdc_prefix(self._serial) + ["fport", "rm", token, token],
+                                hpfx + ["fport", "rm", token, token],
                                 check=False,
                             )
                 for port in ports:
@@ -182,7 +207,7 @@ class ReverseManager:
                 return {"ok": True}
 
             self._runner(
-                adb_prefix(self._serial) + ["reverse", "--remove-all"],
+                _rev_dep("adb_prefix")(self._serial) + ["reverse", "--remove-all"],
             )
             return {"ok": True}
         except Exception as exc:
@@ -194,9 +219,9 @@ class ReverseManager:
             return []
         try:
             if self._platform == "harmony":
-                cmd = hdc_prefix(self._serial) + ["fport", "ls"]
+                cmd = _rev_dep("hdc_prefix")(self._serial) + ["fport", "ls"]
             else:
-                cmd = adb_prefix(self._serial) + ["reverse", "--list"]
+                cmd = _rev_dep("adb_prefix")(self._serial) + ["reverse", "--list"]
             result = self._runner(
                 cmd,
                 check=False,

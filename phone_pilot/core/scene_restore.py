@@ -508,6 +508,56 @@ class _Android:
         )
         return xml, nodes
 
+    @contextmanager
+    def apk_file(self, path):
+        """Stream installed APK in 64KB chunks into an unlinked temp file (zero whole-APK RAM copy)."""
+        import tempfile
+
+        tmp_fh = tempfile.TemporaryFile(mode="w+b")
+        try:
+            total = 0
+            with self.guard():
+                proc = subprocess.Popen(
+                    self.prefix + ["exec-out", "cat", path],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+                deadline = time.monotonic() + 30.0
+                try:
+                    assert proc.stdout is not None
+                    while True:
+                        chunk = proc.stdout.read(65536)
+                        if not chunk:
+                            break
+                        tmp_fh.write(chunk)
+                        total += len(chunk)
+                        if time.monotonic() > deadline:
+                            proc.kill()
+                            proc.wait()
+                            raise SceneError(
+                                "apk_unreadable", "Timed out streaming installed APK"
+                            )
+                    rc = proc.wait(timeout=max(0.5, deadline - time.monotonic()))
+                except SceneError:
+                    raise
+                except Exception as exc:
+                    proc.kill()
+                    proc.wait()
+                    raise SceneError(
+                        "apk_unreadable", "Cannot statically inspect installed APK"
+                    ) from exc
+            _require(
+                rc == 0 and total > 0,
+                "apk_unreadable",
+                "Cannot statically inspect installed APK",
+            )
+            tmp_fh.flush()
+            tmp_fh.seek(0)
+            yield tmp_fh
+        finally:
+            tmp_fh.close()
+
     def apk_bytes(self, path):
         import subprocess
 
@@ -806,36 +856,83 @@ def _lease(serial):
         pin_ctx.__exit__(None, None, None)
 
 
-def _apk_preflight(data, package, digest):
-    """Inspect actual installed APK bytes, not optional dumpsys permission sections.
+_APK_STREAM_CHUNK = 65536
 
-    Uses existing optional androguard when available; missing static parser is a
-    blocker, never permission-free inference. No tool executable is loaded from
-    the run package and APK payload is never installed or executed.
-    """
+
+def _sha256_apk_source(source) -> str:
+    """Compute SHA256 over a Path, binary stream, or buffer using 64KB streaming digest."""
+    if isinstance(source, (str, os.PathLike)):
+        with open(os.fspath(source), "rb") as fh:
+            return _sha256_apk_source(fh)
+    if hasattr(source, "read"):
+        if hasattr(source, "seek"):
+            source.seek(0)
+        if hasattr(hashlib, "file_digest"):
+            try:
+                return hashlib.file_digest(source, "sha256").hexdigest()
+            except (TypeError, ValueError, OSError):
+                if hasattr(source, "seek"):
+                    source.seek(0)
+        hasher = hashlib.sha256()
+        while True:
+            chunk = source.read(_APK_STREAM_CHUNK)
+            if not chunk:
+                break
+            hasher.update(chunk)
+        return hasher.hexdigest()
+    mv = memoryview(source)
+    hasher = hashlib.sha256()
+    for off in range(0, len(mv), _APK_STREAM_CHUNK):
+        hasher.update(mv[off : off + _APK_STREAM_CHUNK])
+    return hasher.hexdigest()
+
+
+@contextmanager
+def _open_apk_zip_stream(source):
+    """Yield a seekable binary stream for zipfile without whole-file Path.read_bytes()."""
     import io
+
+    if isinstance(source, (str, os.PathLike)):
+        with open(os.fspath(source), "rb") as fh:
+            yield fh
+        return
+    if hasattr(source, "read") and hasattr(source, "seek"):
+        source.seek(0)
+        yield source
+        return
+    yield io.BytesIO(source)
+
+
+def _apk_preflight(data, package, digest):
+    """Inspect actual installed APK stream/path/bytes, not optional dumpsys permission sections.
+
+    Streams SHA256 via hashlib.file_digest / 64KB chunks and reads only the single
+    AndroidManifest.xml entry via zipfile. Uses optional androguard lazily when
+    available; missing static parser is a blocker, never permission-free inference.
+    """
     import zipfile
 
     _require(
-        hashlib.sha256(data).hexdigest() == digest,
+        _sha256_apk_source(data) == digest,
         "apk_hash_mismatch",
         "Installed APK byte hash mismatch",
     )
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            names = archive.namelist()
-            _require(
-                names.count("AndroidManifest.xml") == 1,
-                "apk_unsupported",
-                "Unique APK manifest required",
-            )
-            info = archive.getinfo("AndroidManifest.xml")
-            _require(
-                info.file_size <= 1024 * 1024,
-                "apk_unsupported",
-                "APK manifest too large",
-            )
-            manifest = archive.read(info)
+        with _open_apk_zip_stream(data) as apk_stream:
+            with zipfile.ZipFile(apk_stream) as archive:
+                names = archive.namelist()
+                _require(
+                    names.count("AndroidManifest.xml") == 1,
+                    "apk_unsupported",
+                    "Unique APK manifest required",
+                )
+                info = archive.getinfo("AndroidManifest.xml")
+                _require(
+                    info.file_size <= 1024 * 1024,
+                    "apk_unsupported",
+                    "APK manifest too large",
+                )
+                manifest = archive.read(info)
         try:
             from androguard.core.axml import AXMLPrinter
 
@@ -1418,8 +1515,7 @@ def _mount_replay_media_handler(server: Any, run_dir: Optional[Path] = None) -> 
                 except Exception:
                     continue
                 if inside and fpath.is_file() and not fpath.is_symlink():
-                    raw = fpath.read_bytes()
-                    total = len(raw)
+                    total = fpath.stat().st_size
                     ext = fpath.suffix.lower()
                     ctype = (
                         "video/mp4"
@@ -1443,15 +1539,23 @@ def _mount_replay_media_handler(server: Any, run_dir: Optional[Path] = None) -> 
                                 self.send_header("Content-Range", f"bytes */{total}")
                                 self.end_headers()
                                 return
-                            chunk = raw[start : end + 1]
+                            span_len = end - start + 1
                             self.send_response(206)
                             self.send_header("Content-Type", ctype)
                             self.send_header("Accept-Ranges", "bytes")
                             self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-                            self.send_header("Content-Length", str(len(chunk)))
+                            self.send_header("Content-Length", str(span_len))
                             self.end_headers()
-                            if self.command != "HEAD" and chunk:
-                                self.wfile.write(chunk)
+                            if self.command != "HEAD" and span_len > 0:
+                                with fpath.open("rb") as mfh:
+                                    mfh.seek(start)
+                                    rem = span_len
+                                    while rem > 0:
+                                        blk = mfh.read(min(_APK_STREAM_CHUNK, rem))
+                                        if not blk:
+                                            break
+                                        self.wfile.write(blk)
+                                        rem -= len(blk)
                             return
                         except Exception:
                             pass
@@ -1460,8 +1564,13 @@ def _mount_replay_media_handler(server: Any, run_dir: Optional[Path] = None) -> 
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Length", str(total))
                     self.end_headers()
-                    if self.command != "HEAD" and raw:
-                        self.wfile.write(raw)
+                    if self.command != "HEAD" and total > 0:
+                        with fpath.open("rb") as mfh:
+                            while True:
+                                blk = mfh.read(_APK_STREAM_CHUNK)
+                                if not blk:
+                                    break
+                                self.wfile.write(blk)
                     return
         orig_handle(self)
 
@@ -2387,11 +2496,19 @@ def restore_scene(
                     "untrusted_package",
                     "Only debuggable offline demo supported",
                 )
-                _apk_preflight(
-                    android.apk_bytes(paths[0][8:]),
-                    package,
-                    m["package"]["installed_apk_sha256"],
-                )
+                if hasattr(android, "apk_file"):
+                    with android.apk_file(paths[0][8:]) as apk_stream:
+                        _apk_preflight(
+                            apk_stream,
+                            package,
+                            m["package"]["installed_apk_sha256"],
+                        )
+                else:
+                    _apk_preflight(
+                        android.apk_bytes(paths[0][8:]),
+                        package,
+                        m["package"]["installed_apk_sha256"],
+                    )
                 _require(
                     "android.permission." not in details,
                     "permissions_unsupported",

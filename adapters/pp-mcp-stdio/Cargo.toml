@@ -1,0 +1,15 @@
+[package]
+name = "pp-mcp-stdio"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight lazy-spawn stateful MCP stdio proxy for phone-pilot"
+
+[dependencies]
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -32,8 +32,37 @@ from phone_pilot.mcp._state import (
     set_mock_handle,
 )
 from phone_pilot.mcp.server import mcp
-from phone_pilot.mock import MockControlClient, MockServer, RequestLog, RuleStore
-from phone_pilot.mock.reverse import ReverseManager
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from phone_pilot.mock import MockControlClient, MockServer
+    from phone_pilot.mock.reverse import ReverseManager
+
+_LAZY_MOCK_SYMS: dict[str, tuple[str, str]] = {
+    "MockControlClient": ("phone_pilot.mock.client", "MockControlClient"),
+    "MockServer": ("phone_pilot.mock.server", "MockServer"),
+    "RequestLog": ("phone_pilot.mock.rules", "RequestLog"),
+    "RuleStore": ("phone_pilot.mock.rules", "RuleStore"),
+    "ReverseManager": ("phone_pilot.mock.reverse", "ReverseManager"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_MOCK_SYMS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod = importlib.import_module(target[0])
+    val = getattr(mod, target[1])
+    globals()[name] = val
+    return val
+
+
+def _mock_sym(name: str):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 # ---------------------------------------------------------------------------
 # Internal sync helpers
@@ -62,9 +91,9 @@ def _mock_start_sync(
         _cleanup_handle(existing)
 
     # 3. 创建 RuleStore / RequestLog / MockServer
-    store = RuleStore()
-    log = RequestLog()
-    server = MockServer(store, log, ctrl_port=ctrl_port, data_port=data_port)
+    store = _mock_sym("RuleStore")()
+    log = _mock_sym("RequestLog")()
+    server = _mock_sym("MockServer")(store, log, ctrl_port=ctrl_port, data_port=data_port)
 
     try:
         start_result = server.start()
@@ -80,7 +109,7 @@ def _mock_start_sync(
     actual_data_port = server.data_port
 
     # 4. 建 reverse 隧道（iOS 模拟器共享主机 loopback，为 no-op）
-    rev = ReverseManager(resolved_serial, platform=_plat or "android")
+    rev = _mock_sym("ReverseManager")(resolved_serial, platform=_plat or "android")
     rev_result = rev.setup(actual_data_port)
     if not rev_result.get("ok"):
         server.stop()
@@ -90,7 +119,7 @@ def _mock_start_sync(
         }
 
     # 5. 创建控制客户端
-    client = MockControlClient(actual_ctrl_port)
+    client = _mock_sym("MockControlClient")(actual_ctrl_port)
 
     # 6. 存单实例句柄
     set_mock_handle(

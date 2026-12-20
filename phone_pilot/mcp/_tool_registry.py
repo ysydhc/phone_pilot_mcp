@@ -10,9 +10,12 @@ and registers every tool at startup (backward-compatible mode).
 
 from __future__ import annotations
 
+import functools
+import importlib
 import os
+import sys
 import threading
-from typing import Any
+from typing import Any, Iterable
 
 # ---------------------------------------------------------------------------
 # Core tools — always registered, cover ~90 % of common workflows
@@ -176,12 +179,103 @@ CATEGORY_DESCRIPTIONS: dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
-# Runtime state — hidden tools cache
+# Runtime state — hidden tools cache & on-demand extended module loader
 # ---------------------------------------------------------------------------
+
+ALL_EXTENDED_TOOLS: frozenset[str] = frozenset(
+    {n for names in EXTENDED_CATEGORIES.values() for n in names} - CORE_TOOLS
+)
+
+DEFERRED_EXTENDED_MODULES: tuple[str, ...] = (
+    "phone_pilot.mcp._recording_tools",
+    "phone_pilot.mcp._ui_tools",
+    "phone_pilot.mcp._image_tools",
+    "phone_pilot.mcp._resource_tools",
+    "phone_pilot.mcp._system_tools",
+    "phone_pilot.mcp._script_record_tools",
+    "phone_pilot.mcp._mock_tools",
+    "phone_pilot.mcp._evolution_tools",
+    "phone_pilot.mcp._decide_tools",
+)
+
+CATEGORY_DEFERRED_MODULES: dict[str, tuple[str, ...]] = {
+    "device": ("phone_pilot.mcp._system_tools",),
+    "input": (),
+    "ui_find": (
+        "phone_pilot.mcp._ui_tools",
+        "phone_pilot.mcp._image_tools",
+        "phone_pilot.mcp._evolution_tools",
+        "phone_pilot.mcp._decide_tools",
+    ),
+    "app": (),
+    "recording": (
+        "phone_pilot.mcp._recording_tools",
+        "phone_pilot.mcp._image_tools",
+    ),
+    "logcat": (),
+    "advanced": (
+        "phone_pilot.mcp._system_tools",
+        "phone_pilot.mcp._resource_tools",
+        "phone_pilot.mcp._evolution_tools",
+    ),
+    "script_record": ("phone_pilot.mcp._script_record_tools",),
+    "graph": ("phone_pilot.mcp._evolution_tools",),
+    "mock": ("phone_pilot.mcp._mock_tools",),
+}
 
 _lock = threading.Lock()
 _hidden_tools: dict[str, Any] = {}  # name -> Tool object
 _active_categories: set[str] = set()
+_layered_setup_done: bool = False
+_mcp_server_ref: Any = None
+
+
+def _load_deferred_modules(mod_names: Iterable[str]) -> None:
+    """Import any deferred extended tool modules not yet loaded."""
+    for mod_name in mod_names:
+        if mod_name not in sys.modules:
+            importlib.import_module(mod_name)
+
+
+def ensure_all_extended_modules_loaded() -> None:
+    """Import all deferred extended tool modules so every tool is registered."""
+    _load_deferred_modules(DEFERRED_EXTENDED_MODULES)
+
+
+def install_layered_registration_hook(mcp_server: Any) -> None:
+    """Route late-imported extended tools into ``_hidden_tools`` when layered mode is active.
+
+    Must be installed BEFORE runtime decorator hooks (telemetry/safety/recording/cache)
+    so the registered Tool object captures all four wrappers before moving to ``_hidden_tools``.
+    """
+    original_tool = mcp_server.tool
+
+    @functools.wraps(original_tool)
+    def layered_tool(*t_args: Any, **t_kwargs: Any) -> Any:
+        decorator = original_tool(*t_args, **t_kwargs)
+
+        def post_register(fn: Any) -> Any:
+            res = decorator(fn)
+            tool_name = getattr(fn, "__name__", "")
+            if (
+                _layered_setup_done
+                and is_layered_mode()
+                and tool_name in ALL_EXTENDED_TOOLS
+            ):
+                with _lock:
+                    is_active = any(
+                        tool_name in EXTENDED_CATEGORIES.get(cat, ())
+                        for cat in _active_categories
+                    )
+                    if not is_active:
+                        tool_obj = mcp_server._tool_manager._tools.pop(tool_name, None)
+                        if tool_obj is not None:
+                            _hidden_tools[tool_name] = tool_obj
+            return res
+
+        return post_register
+
+    mcp_server.tool = layered_tool
 
 
 # ---------------------------------------------------------------------------
@@ -201,19 +295,22 @@ def is_layered_mode() -> bool:
 def setup_layered_tools(mcp_server: Any) -> None:
     """Remove extended tools from the MCP server and cache them.
 
-    Call this **once** after all tool sub-modules have been imported.
+    Call this **once** after core tool sub-modules have been imported.
     In non-layered mode (env var override) this is a no-op.
     """
+    global _layered_setup_done, _mcp_server_ref
+    _mcp_server_ref = mcp_server
     if not is_layered_mode():
+        _layered_setup_done = False
         return
 
-    all_extended_names: set[str] = set()
-    for names in EXTENDED_CATEGORIES.values():
-        all_extended_names.update(names)
-    all_extended_names -= CORE_TOOLS
-
     with _lock:
-        for name in all_extended_names:
+        _layered_setup_done = True
+        for name in ALL_EXTENDED_TOOLS:
+            if any(
+                name in EXTENDED_CATEGORIES.get(cat, ()) for cat in _active_categories
+            ):
+                continue
             tool = mcp_server._tool_manager._tools.pop(name, None)
             if tool is not None:
                 _hidden_tools[name] = tool
@@ -227,6 +324,8 @@ def activate_category(mcp_server: Any, category: str) -> list[str]:
     names = EXTENDED_CATEGORIES.get(category, [])
     if not names:
         return []
+
+    _load_deferred_modules(CATEGORY_DEFERRED_MODULES.get(category, ()))
 
     activated: list[str] = []
     with _lock:
@@ -244,6 +343,7 @@ def activate_category(mcp_server: Any, category: str) -> list[str]:
 
 def activate_by_keyword(mcp_server: Any, keyword: str) -> list[str]:
     """Activate hidden tools whose name or description matches *keyword*."""
+    ensure_all_extended_modules_loaded()
     kw = keyword.lower()
     activated: list[str] = []
     with _lock:
@@ -263,9 +363,25 @@ def get_category_summary() -> list[dict[str, Any]]:
     """Return a summary of all extended categories for display."""
     summary: list[dict[str, Any]] = []
     with _lock:
+        reg_tools = (
+            set(_mcp_server_ref._tool_manager._tools.keys())
+            if _mcp_server_ref is not None
+            else set()
+        )
+        layered = _layered_setup_done and is_layered_mode()
         for cat_id, names in EXTENDED_CATEGORIES.items():
             loaded = cat_id in _active_categories
-            hidden_count = sum(1 for n in names if n in _hidden_tools)
+            hidden_count = sum(
+                1
+                for n in names
+                if n in _hidden_tools
+                or (
+                    layered
+                    and not loaded
+                    and n in ALL_EXTENDED_TOOLS
+                    and n not in reg_tools
+                )
+            )
             summary.append(
                 {
                     "category": cat_id,
@@ -281,5 +397,6 @@ def get_category_summary() -> list[dict[str, Any]]:
 
 def get_hidden_tool_info() -> dict[str, str]:
     """Return {name: description} for all currently hidden tools."""
+    ensure_all_extended_modules_loaded()
     with _lock:
         return {name: tool.description or "" for name, tool in _hidden_tools.items()}

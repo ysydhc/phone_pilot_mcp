@@ -32,6 +32,7 @@ worktrees/
 .recordings/
 uv.lock
 .docs/
+adapters/pp-mcp-stdio/target/
 
 workflows/
 workflow/

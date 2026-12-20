@@ -11,14 +11,32 @@ import pathlib
 from typing import Optional
 
 from phone_pilot.mcp.server import mcp
-from phone_pilot.core.resource import (
-    res_add,
-    res_update,
-    res_delete,
-    res_get,
-    res_list,
-    res_resolve,
+
+_LAZY_RESOURCE_FNS = (
+    "res_add",
+    "res_update",
+    "res_delete",
+    "res_get",
+    "res_list",
+    "res_resolve",
 )
+
+
+def __getattr__(name: str):
+    if name in _LAZY_RESOURCE_FNS:
+        import importlib
+
+        mod = importlib.import_module("phone_pilot.core.resource")
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _res_fn(name: str):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 
 # =============================================================================
@@ -51,7 +69,7 @@ async def phone_res_add(
         - 可通过 @res:key 在其他工具中引用
     """
     try:
-        return res_add(path, key=key, out_dir=out_dir, meta=meta)
+        return _res_fn("res_add")(path, key=key, out_dir=out_dir, meta=meta)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -81,7 +99,9 @@ async def phone_res_update(
         - 资源仍位于 out_dir/cache/pic/ 目录
     """
     try:
-        return res_update(key, path=path, new_key=new_key, out_dir=out_dir, meta=meta)
+        return _res_fn("res_update")(
+            key, path=path, new_key=new_key, out_dir=out_dir, meta=meta
+        )
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -107,7 +127,7 @@ async def phone_res_delete(
         - 索引位于 out_dir/cache/pic/index.json，文件在 out_dir/cache/pic/
     """
     try:
-        return res_delete(key, out_dir=out_dir, delete_file=delete_file)
+        return _res_fn("res_delete")(key, out_dir=out_dir, delete_file=delete_file)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -129,7 +149,7 @@ async def phone_res_get(
         或 {"ok": False, "error": "resource_not_found", "key": str}
     """
     try:
-        return res_get(key, out_dir=out_dir)
+        return _res_fn("res_get")(key, out_dir=out_dir)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -151,7 +171,7 @@ async def phone_res_list(
         - 从 out_dir/cache/pic/index.json 读取索引
     """
     try:
-        return res_list(out_dir=out_dir)
+        return _res_fn("res_list")(out_dir=out_dir)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -173,7 +193,7 @@ async def phone_res_resolve(
         非 @res: 引用时 resolved=value, cached=False
     """
     try:
-        return res_resolve(value, out_dir=out_dir)
+        return _res_fn("res_resolve")(value, out_dir=out_dir)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

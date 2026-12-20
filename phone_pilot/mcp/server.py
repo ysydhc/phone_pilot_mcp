@@ -24,10 +24,45 @@ Response contract (响应约定):
 
 from __future__ import annotations
 
+import importlib.abc
 import pathlib
 import sys
 
 from contextlib import asynccontextmanager
+
+if __name__ == "__main__":
+    # Alias __main__ before submodule imports so `python -m phone_pilot.mcp.server`
+    # never executes server.py twice or creates a duplicate FastMCP instance.
+    sys.modules.setdefault("phone_pilot.mcp.server", sys.modules[__name__])
+
+
+class _SkipMcpCliPrettyFinder(importlib.abc.MetaPathFinder):
+    """Defer CLI-only rich/pygments/httpx._main during headless FastMCP instantiation."""
+
+    def find_spec(self, fullname: str, path=None, target=None):
+        if fullname in ("httpx._main", "rich") or fullname.startswith("rich."):
+            raise ImportError("defer optional CLI pretty-printing during MCP init")
+        return None
+
+
+def _create_fastmcp_instance(server_name: str):
+    """Import FastMCP and instantiate it without pulling in 80+ rich/pygments CLI modules."""
+    from phone_pilot.core.runtime_config import is_eager_imports_enabled
+
+    cli_guard = None
+    if (
+        not is_eager_imports_enabled()
+        and "httpx._main" not in sys.modules
+        and "rich" not in sys.modules
+    ):
+        cli_guard = _SkipMcpCliPrettyFinder()
+        sys.meta_path.insert(0, cli_guard)
+    try:
+        cls = _import_fastmcp()
+        return cls, cls(server_name)
+    finally:
+        if cli_guard is not None and cli_guard in sys.meta_path:
+            sys.meta_path.remove(cli_guard)
 
 
 def _import_fastmcp():
@@ -40,17 +75,20 @@ def _import_fastmcp():
     """
     def _lookup_cls():
         try:
-            from mcp.server import FastMCP  # type: ignore
+            from mcp.server.fastmcp import FastMCP  # type: ignore
+
             return FastMCP
         except ImportError:
             pass
         try:
             from mcp.server.mcpserver import MCPServer  # type: ignore
+
             return MCPServer
         except ImportError:
             pass
         try:
-            from mcp.server.fastmcp import FastMCP  # type: ignore
+            from mcp.server import FastMCP  # type: ignore
+
             return FastMCP
         except ImportError:
             pass
@@ -99,19 +137,21 @@ def _import_fastmcp():
         sys.path = original_sys_path
 
 
-FastMCP = _import_fastmcp()
-
-# ---------------------------------------------------------------------------
-# MCP server instance — shared by all tool sub-modules
-# ---------------------------------------------------------------------------
-
-mcp = FastMCP("phone_pilot")
+FastMCP, mcp = _create_fastmcp_instance("phone_pilot")
 
 # ---------------------------------------------------------------------------
 # Install the recording hook BEFORE tool modules are imported, so every
 # @mcp.tool() registration is wrapped to report calls to the recorder.
 # ---------------------------------------------------------------------------
 
+from phone_pilot.core.runtime_config import is_eager_imports_enabled as _is_eager_imports_enabled  # noqa: E402
+from phone_pilot.mcp._tool_registry import (  # noqa: E402
+    DEFERRED_EXTENDED_MODULES,
+    ensure_all_extended_modules_loaded,
+    install_layered_registration_hook,
+    is_layered_mode,
+    setup_layered_tools,
+)
 from phone_pilot.mcp._recorder import install_recording_hook  # noqa: E402
 from phone_pilot.mcp._cache_hook import install_cache_invalidation_hook  # noqa: E402
 from phone_pilot.mcp._telemetry_hook import install_telemetry_hook  # noqa: E402
@@ -119,6 +159,9 @@ from phone_pilot.mcp._safety_hook import (  # noqa: E402
     install_safety_gate_hook,
     register_safety_policy_tools,
 )
+
+# Route late-imported extended tools to _hidden_tools after FastMCP wraps all 4 runtime hooks.
+install_layered_registration_hook(mcp)
 
 # Outermost -> innermost at runtime: telemetry -> safety_gate -> recording -> cache_invalidation
 install_telemetry_hook(mcp)
@@ -143,40 +186,162 @@ from phone_pilot.mcp._state import (  # noqa: E402, F401
 )
 
 # ---------------------------------------------------------------------------
-# Import tool sub-modules — each registers its @mcp.tool() on import.
-# Star imports re-export tool functions for backward compatibility
-# (tests and external code may import them from phone_pilot.mcp.server).
+# Import core-bearing tool sub-modules — each registers its @mcp.tool() on import.
+# Pure-extended tool sub-modules are loaded lazily on demand (via activate_category,
+# activate_by_keyword, or PEP 562 __getattr__ on this module) unless layered mode
+# is disabled or PHONE_PILOT_EAGER_IMPORTS=1.
 # ---------------------------------------------------------------------------
 
 from phone_pilot.mcp._device_tools import *  # noqa: E402, F401, F403
-from phone_pilot.mcp._recording_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._nav_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._input_tools import *  # noqa: E402, F401, F403
-from phone_pilot.mcp._ui_tools import *  # noqa: E402, F401, F403
-from phone_pilot.mcp._image_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._app_tools import *  # noqa: E402, F401, F403
-from phone_pilot.mcp._resource_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._verify_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._logcat_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._script_tools import *  # noqa: E402, F401, F403
-from phone_pilot.mcp._system_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._page_state_tools import *  # noqa: E402, F401, F403
-from phone_pilot.mcp._script_record_tools import *  # noqa: E402, F401, F403
 from phone_pilot.mcp._discovery_tools import *  # noqa: E402, F401, F403
-from phone_pilot.mcp._mock_tools import *  # noqa: E402, F401, F403
-from phone_pilot.mcp._evolution_tools import *  # noqa: E402, F401, F403
-from phone_pilot.mcp._decide_tools import *  # noqa: E402, F401, F403
 
 register_safety_policy_tools(mcp)
+
+_DEFERRED_SERVER_SYMBOLS: dict[str, str] = {
+    # _recording_tools
+    "phone_start_recording": "phone_pilot.mcp._recording_tools",
+    "phone_recording_status": "phone_pilot.mcp._recording_tools",
+    "phone_stop_recording": "phone_pilot.mcp._recording_tools",
+    # _ui_tools
+    "phone_find_element": "phone_pilot.mcp._ui_tools",
+    "phone_get_current_activity": "phone_pilot.mcp._ui_tools",
+    # _image_tools
+    "phone_find_image": "phone_pilot.mcp._image_tools",
+    "phone_ocr_find": "phone_pilot.mcp._image_tools",
+    "phone_compare_screenshot": "phone_pilot.mcp._image_tools",
+    "resolve_or_cache_path": "phone_pilot.mcp._image_tools",
+    # _resource_tools
+    "phone_res_add": "phone_pilot.mcp._resource_tools",
+    "phone_res_update": "phone_pilot.mcp._resource_tools",
+    "phone_res_delete": "phone_pilot.mcp._resource_tools",
+    "phone_res_get": "phone_pilot.mcp._resource_tools",
+    "phone_res_list": "phone_pilot.mcp._resource_tools",
+    "phone_res_resolve": "phone_pilot.mcp._resource_tools",
+    "phone_recordings_list": "phone_pilot.mcp._resource_tools",
+    "phone_recordings_get": "phone_pilot.mcp._resource_tools",
+    "phone_replay_recording": "phone_pilot.mcp._resource_tools",
+    "phone_push_and_run_monkey": "phone_pilot.mcp._resource_tools",
+    "res_add": "phone_pilot.mcp._resource_tools",
+    "res_update": "phone_pilot.mcp._resource_tools",
+    "res_delete": "phone_pilot.mcp._resource_tools",
+    "res_get": "phone_pilot.mcp._resource_tools",
+    "res_list": "phone_pilot.mcp._resource_tools",
+    "res_resolve": "phone_pilot.mcp._resource_tools",
+    # _system_tools
+    "phone_read_clipboard": "phone_pilot.mcp._system_tools",
+    "phone_get_notifications": "phone_pilot.mcp._system_tools",
+    "phone_toggle_wifi": "phone_pilot.mcp._system_tools",
+    "phone_toggle_airplane": "phone_pilot.mcp._system_tools",
+    "phone_execute_shell": "phone_pilot.mcp._system_tools",
+    "phone_get_device_info": "phone_pilot.mcp._system_tools",
+    "execute_shell": "phone_pilot.mcp._system_tools",
+    "get_clipboard_text": "phone_pilot.mcp._system_tools",
+    "get_device_model_and_version": "phone_pilot.mcp._system_tools",
+    "get_notifications": "phone_pilot.mcp._system_tools",
+    "set_airplane_mode": "phone_pilot.mcp._system_tools",
+    "set_wifi_enabled": "phone_pilot.mcp._system_tools",
+    # _script_record_tools
+    "phone_record_script_start": "phone_pilot.mcp._script_record_tools",
+    "phone_record_script_status": "phone_pilot.mcp._script_record_tools",
+    "phone_record_script_stop": "phone_pilot.mcp._script_record_tools",
+    "phone_replay_trace": "phone_pilot.mcp._script_record_tools",
+    # _mock_tools
+    "phone_mock_start": "phone_pilot.mcp._mock_tools",
+    "phone_mock_stop": "phone_pilot.mcp._mock_tools",
+    "phone_mock_set_rule": "phone_pilot.mcp._mock_tools",
+    "phone_mock_load_seed": "phone_pilot.mcp._mock_tools",
+    "phone_mock_get_rules": "phone_pilot.mcp._mock_tools",
+    "phone_mock_delete_rule": "phone_pilot.mcp._mock_tools",
+    "phone_mock_get_requests": "phone_pilot.mcp._mock_tools",
+    "phone_mock_status": "phone_pilot.mcp._mock_tools",
+    "phone_mock_assert_switched": "phone_pilot.mcp._mock_tools",
+    # _evolution_tools
+    "phone_check_freshness": "phone_pilot.mcp._evolution_tools",
+    "phone_explore_app": "phone_pilot.mcp._evolution_tools",
+    "phone_generate_dashboard": "phone_pilot.mcp._evolution_tools",
+    "phone_get_focused_state": "phone_pilot.mcp._evolution_tools",
+    "phone_load_ui_graph": "phone_pilot.mcp._evolution_tools",
+    "phone_navigate_to": "phone_pilot.mcp._evolution_tools",
+    "phone_record_transition": "phone_pilot.mcp._evolution_tools",
+    "phone_save_ui_graph": "phone_pilot.mcp._evolution_tools",
+    "phone_verify_ad_format": "phone_pilot.mcp._evolution_tools",
+    # _decide_tools
+    "phone_decide": "phone_pilot.mcp._decide_tools",
+    "DecisionQuestion": "phone_pilot.mcp._decide_tools",
+    "MalformedDecisionError": "phone_pilot.mcp._decide_tools",
+    "evaluate_local_heuristic": "phone_pilot.mcp._decide_tools",
+    "format_compact_state_text": "phone_pilot.mcp._decide_tools",
+    "run_phone_decide": "phone_pilot.mcp._decide_tools",
+    "validate_decision_item": "phone_pilot.mcp._decide_tools",
+}
+
+if not is_layered_mode() or _is_eager_imports_enabled():
+    import importlib as _importlib
+
+    ensure_all_extended_modules_loaded()
+    for _mod_name in DEFERRED_EXTENDED_MODULES:
+        _mod = _importlib.import_module(_mod_name)
+        for _k in getattr(_mod, "__all__", [n for n in dir(_mod) if not n.startswith("_")]):
+            globals().setdefault(_k, getattr(_mod, _k))
 
 # ---------------------------------------------------------------------------
 # Layered tool loading — hide extended tools to reduce agent context overhead.
 # Set PHONE_PILOT_LOAD_ALL_TOOLS=1 to disable and register all tools.
 # ---------------------------------------------------------------------------
 
-from phone_pilot.mcp._tool_registry import setup_layered_tools  # noqa: E402
-
 setup_layered_tools(mcp)
+
+
+_CORE_TOOL_MODULES: tuple[str, ...] = (
+    "phone_pilot.mcp._device_tools",
+    "phone_pilot.mcp._nav_tools",
+    "phone_pilot.mcp._input_tools",
+    "phone_pilot.mcp._app_tools",
+    "phone_pilot.mcp._verify_tools",
+    "phone_pilot.mcp._logcat_tools",
+    "phone_pilot.mcp._script_tools",
+    "phone_pilot.mcp._page_state_tools",
+    "phone_pilot.mcp._discovery_tools",
+)
+
+
+def __getattr__(name: str):
+    if name == "phone_set_safety_policy":
+        tool_obj = mcp._tool_manager._tools.get(name)
+        if tool_obj is None:
+            from phone_pilot.mcp._tool_registry import _hidden_tools
+
+            tool_obj = _hidden_tools.get(name)
+        if tool_obj is not None and hasattr(tool_obj, "fn"):
+            globals()[name] = tool_obj.fn
+            return tool_obj.fn
+    mod_name = _DEFERRED_SERVER_SYMBOLS.get(name)
+    if mod_name is not None:
+        import importlib
+
+        mod = importlib.import_module(mod_name)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    # Handle circular-import ordering when a core tool submodule was imported before server.py
+    for core_mod_name in _CORE_TOOL_MODULES:
+        core_mod = sys.modules.get(core_mod_name)
+        if core_mod is not None and hasattr(core_mod, name):
+            val = getattr(core_mod, name)
+            globals()[name] = val
+            return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(_DEFERRED_SERVER_SYMBOLS.keys()))
 
 # ---------------------------------------------------------------------------
 # Server Lifecycle, Stdio Isolation, Teardown & Idle Memory Governance

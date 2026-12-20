@@ -131,19 +131,38 @@ def _encode_screenshot_b64(
         from PIL import Image
 
         with Image.open(io.BytesIO(img_bytes)) as img:
-            rgb_img = img.convert("RGB")
-            w, h = rgb_img.size
-            if max(w, h) > max_side and max(w, h) > 0:
-                scale = max_side / float(max(w, h))
-                new_w = max(1, int(round(w * scale)))
-                new_h = max(1, int(round(h * scale)))
+            orig_w, orig_h = img.size
+            max_dim = max(orig_w, orig_h)
+            need_resize = max_dim > max_side and max_dim > 0
+            if need_resize:
+                scale = max_side / float(max_dim)
+                new_w = max(1, int(round(orig_w * scale)))
+                new_h = max(1, int(round(orig_h * scale)))
+                if hasattr(img, "draft"):
+                    try:
+                        img.draft("RGB", (new_w, new_h))
+                    except Exception:
+                        pass
                 resample = getattr(
-                    getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC
+                    getattr(Image, "Resampling", Image), "BILINEAR", Image.BILINEAR
                 )
-                rgb_img = rgb_img.resize((new_w, new_h), resample)
+                work_img = (
+                    img.resize((new_w, new_h), resample)
+                    if img.size != (new_w, new_h)
+                    else img
+                )
+            else:
+                if hasattr(img, "draft") and img.mode != "RGB":
+                    try:
+                        img.draft("RGB", (orig_w, orig_h))
+                    except Exception:
+                        pass
+                work_img = img
+
+            rgb_img = work_img if work_img.mode == "RGB" else work_img.convert("RGB")
             out = io.BytesIO()
             rgb_img.save(out, format="JPEG", quality=quality)
-            return base64.b64encode(out.getvalue()).decode("ascii")
+            return base64.b64encode(out.getbuffer()).decode("ascii")
     except Exception:
         return base64.b64encode(img_bytes).decode("ascii")
 
@@ -194,9 +213,21 @@ def _build_post_action_page_state(
 # =============================================================================
 
 
-def _classify_element(class_name: str | None) -> str:
-    """Classify a UI element into a human-readable type for LLM consumption."""
-    cn = (class_name or "").lower()
+_SKIP_CONTAINER_CLASSES: tuple[str, ...] = (
+    "framelayout",
+    "linearlayout",
+    "relativelayout",
+    "constraintlayout",
+    "coordinatorlayout",
+    "viewgroup",
+)
+_DIALOG_KEYWORDS: tuple[str, ...] = ("dialog", "alert", "sheet", "popup", "modal")
+
+
+def _classify_element_lower(cn: str) -> str:
+    """Classify an already-lowercased UI class name."""
+    if not cn:
+        return "view"
     if "edittext" in cn or "textfield" in cn:
         return "input"
     if "checkbox" in cn or "switch" in cn or "togglebutton" in cn:
@@ -224,6 +255,11 @@ def _classify_element(class_name: str | None) -> str:
     if "spinner" in cn:
         return "dropdown"
     return "view"
+
+
+def _classify_element(class_name: str | None) -> str:
+    """Classify a UI element into a human-readable type for LLM consumption."""
+    return _classify_element_lower((class_name or "").lower())
 
 
 def _build_element_label(node) -> str:
@@ -274,19 +310,25 @@ def _collect_page_elements(
     seen_elem_keys: set[tuple] = set()
 
     for node in nodes:
+        raw_cn = node.class_name or ""
+        cn_low = raw_cn.lower()
+        bounds: Optional[tuple[int, int, int, int]] = None
+        bounds_resolved = False
+
         # Detect scrollable areas
         if node.scrollable:
-            b = node.bounds_tuple()
-            if b:
-                x1, y1, x2, y2 = b
+            bounds = node.bounds_tuple()
+            bounds_resolved = True
+            if bounds:
+                x1, y1, x2, y2 = bounds
                 w_b = max(1, x2 - x1)
                 h_b = max(1, y2 - y1)
                 direction = "horizontal" if w_b > h_b * 1.2 else "vertical"
                 scrollable_areas.append(
                     {
-                        "bounds": list(b),
+                        "bounds": [x1, y1, x2, y2],
                         "direction": direction,
-                        "class": node.class_name or "",
+                        "class": raw_cn,
                     }
                 )
 
@@ -299,7 +341,7 @@ def _collect_page_elements(
             or node.focusable
             or node.scrollable
         )
-        is_input = "edittext" in (node.class_name or "").lower()
+        is_input = "edittext" in cn_low
 
         if (
             not include_invisible
@@ -311,22 +353,19 @@ def _collect_page_elements(
 
         # Skip pure container nodes with no useful info
         if not has_text and not is_interactive and not is_input:
-            cn = (node.class_name or "").lower()
-            if any(
-                skip in cn
-                for skip in [
-                    "framelayout",
-                    "linearlayout",
-                    "relativelayout",
-                    "constraintlayout",
-                    "coordinatorlayout",
-                    "viewgroup",
-                ]
-            ):
+            if any(skip in cn_low for skip in _SKIP_CONTAINER_CLASSES):
                 continue
 
-        center = node.center()
-        bounds = node.bounds_tuple()
+        if not bounds_resolved:
+            bounds = node.bounds_tuple()
+        cx_pre = getattr(node, "_center_x", 0)
+        cy_pre = getattr(node, "_center_y", 0)
+        if type(cx_pre) is int and type(cy_pre) is int and cx_pre and cy_pre:
+            center: Optional[tuple[int, int]] = (cx_pre, cy_pre)
+        elif type(cx_pre) is int and type(cy_pre) is int and bounds:
+            center = ((bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2)
+        else:
+            center = node.center()
         if not center:
             continue  # Skip nodes without position
 
@@ -336,13 +375,20 @@ def _collect_page_elements(
             rid = rid.split(":id/", 1)[1]
 
         label = _build_element_label(node)
-        elem_type = _classify_element(node.class_name)
+        elem_type = _classify_element_lower(cn_low)
+        bounds_key = (
+            bounds
+            if isinstance(bounds, tuple) or bounds is None
+            else tuple(bounds)
+        )
+        clickable_bool = bool(node.clickable)
+        scrollable_bool = bool(node.scrollable)
         dedup_key = (
             elem_type,
             label,
-            tuple(bounds) if bounds else None,
-            bool(node.clickable),
-            bool(node.scrollable),
+            bounds_key,
+            clickable_bool,
+            scrollable_bool,
             rid,
         )
         if dedup_key in seen_elem_keys:
@@ -353,14 +399,14 @@ def _collect_page_elements(
             "index": len(elements),
             "type": elem_type,
             "label": label,
-            "center": list(center),
+            "center": [center[0], center[1]],
             "bounds": list(bounds) if bounds else None,
-            "clickable": bool(node.clickable),
-            "scrollable": bool(node.scrollable),
+            "clickable": clickable_bool,
+            "scrollable": scrollable_bool,
             "resource_id": rid,
         }
-        cn_low = (node.class_name or "").lower()
-        if any(k in cn_low or k in rid.lower() for k in ("dialog", "alert", "sheet", "popup", "modal")):
+        rid_low = rid.lower() if rid else ""
+        if any(k in cn_low or (rid_low and k in rid_low) for k in _DIALOG_KEYWORDS):
             elem_dict["layer"] = "dialog"
         elements.append(elem_dict)
 

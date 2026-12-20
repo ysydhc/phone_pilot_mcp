@@ -7,11 +7,10 @@ Platform-agnostic: operates on bytes, no device dependencies.
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-import numpy as np
-
-from phone_pilot.core.storage import recordings_root
+if TYPE_CHECKING:
+    import numpy as np
 
 
 def _require_cv2():
@@ -81,6 +80,13 @@ def _crop_roi(img, roi: Optional[tuple[int, int, int, int]]):
     return img[y : y + h, x : x + w], (x, y)
 
 
+def _to_gray(cv2, img):
+    """Convert BGR image to 2D grayscale if needed, avoiding redundant conversions."""
+    if getattr(img, "ndim", 3) == 2:
+        return img
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+
 def _match_template_shape(
     *,
     screen_bgr,
@@ -89,17 +95,24 @@ def _match_template_shape(
     roi: Optional[tuple[int, int, int, int]],
     scales: Optional[list[float]],
     max_results: int,
+    _pre_screen_gray: Any = None,
+    _pre_tmpl_gray: Any = None,
+    _pre_roi_offset: Optional[tuple[int, int]] = None,
 ) -> tuple[list[MatchBox], dict]:
     """
     Shape-based template matching using adaptive thresholding.
     Completely insensitive to background color.
     """
-    cv2, np = _require_cv2()
+    cv2, _ = _require_cv2()
 
-    screen_roi, (ox, oy) = _crop_roi(screen_bgr, roi)
+    if _pre_screen_gray is not None and _pre_roi_offset is not None:
+        screen_gray = _pre_screen_gray
+        ox, oy = _pre_roi_offset
+    else:
+        screen_roi, (ox, oy) = _crop_roi(screen_bgr, roi)
+        screen_gray = _to_gray(cv2, screen_roi)
 
-    screen_gray = cv2.cvtColor(screen_roi, cv2.COLOR_BGR2GRAY)
-    tmpl_gray = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
+    tmpl_gray = _pre_tmpl_gray if _pre_tmpl_gray is not None else _to_gray(cv2, tmpl_bgr)
 
     screen_bin = cv2.adaptiveThreshold(
         screen_gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 15, 5
@@ -108,16 +121,17 @@ def _match_template_shape(
         tmpl_gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 15, 5
     )
 
-    tmpl_content_ratio = np.sum(tmpl_bin_orig > 0) / tmpl_bin_orig.size
+    tmpl_content_ratio = cv2.countNonZero(tmpl_bin_orig) / float(tmpl_bin_orig.size)
     if tmpl_content_ratio < 0.01:
         return [], {"method": "shape", "error": "template_no_content"}
 
     scale_list = scales or [1.0]
     sh_, sw_ = screen_bin.shape[:2]
+    th_orig, tw_orig = tmpl_bin_orig.shape[:2]
+    max_k = max(1, int(max_results))
     candidates = []
 
     for sf in scale_list:
-        th_orig, tw_orig = tmpl_bin_orig.shape[:2]
         th_ = max(1, int(th_orig * sf))
         tw_ = max(1, int(tw_orig * sf))
 
@@ -131,11 +145,13 @@ def _match_template_shape(
         else:
             tmpl_bin = tmpl_bin_orig
 
+        # Mutate fresh matchTemplate buffer in-place instead of cloning full float32 map
         result = cv2.matchTemplate(screen_bin, tmpl_bin, cv2.TM_CCOEFF_NORMED)
-        result_work = result.copy()
+        half_tw = int(tw_ * 0.5)
+        half_th = int(th_ * 0.5)
 
-        for _ in range(max(1, int(max_results))):
-            _, max_val, _, max_loc = cv2.minMaxLoc(result_work)
+        for step_idx in range(max_k):
+            _, max_val, _, max_loc = cv2.minMaxLoc(result)
 
             if max_val < threshold:
                 break
@@ -143,7 +159,7 @@ def _match_template_shape(
             x, y = int(max_loc[0]), int(max_loc[1])
 
             match_region = screen_bin[y : y + th_, x : x + tw_]
-            content_ratio = np.sum(match_region > 0) / match_region.size
+            content_ratio = cv2.countNonZero(match_region) / float(match_region.size)
 
             if content_ratio >= tmpl_content_ratio * 0.3:
                 candidates.append(
@@ -157,14 +173,15 @@ def _match_template_shape(
                     )
                 )
 
-            x0 = max(0, x - int(tw_ * 0.5))
-            y0 = max(0, y - int(th_ * 0.5))
-            x1 = min(result_work.shape[1], x + int(tw_ * 0.5))
-            y1 = min(result_work.shape[0], y + int(th_ * 0.5))
-            result_work[y0:y1, x0:x1] = -1.0
+            if step_idx + 1 < max_k:
+                x0 = max(0, x - half_tw)
+                y0 = max(0, y - half_th)
+                x1 = min(result.shape[1], x + half_tw)
+                y1 = min(result.shape[0], y + half_th)
+                result[y0:y1, x0:x1] = -1.0
 
     candidates.sort(key=lambda b: float(b.score), reverse=True)
-    candidates = candidates[: max(1, int(max_results))]
+    candidates = candidates[:max_k]
 
     return candidates, {
         "method": "shape",
@@ -184,6 +201,10 @@ def _match_template_core(
     scales: Optional[list[float]],
     method: str,
     max_results: int,
+    _pre_screen_roi: Any = None,
+    _pre_roi_offset: Optional[tuple[int, int]] = None,
+    _pre_screen_gray: Any = None,
+    _pre_tmpl_gray: Any = None,
 ) -> tuple[list[MatchBox], dict]:
     """
     Core template matching logic.
@@ -197,31 +218,8 @@ def _match_template_core(
     """
     cv2, _ = _require_cv2()
 
-    screen_roi, (ox, oy) = _crop_roi(screen_bgr, roi)
-    if grayscale:
-        screen = cv2.cvtColor(screen_roi, cv2.COLOR_BGR2GRAY)
-        tmpl0 = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
-    else:
-        screen = screen_roi
-        tmpl0 = tmpl_bgr
-
     m = (method or "ccoeff_normed").strip().lower()
-
-    method_map = {
-        "sqdiff_normed": (cv2.TM_SQDIFF_NORMED, True),
-        "ccorr_normed": (cv2.TM_CCORR_NORMED, False),
-        "ccoeff_normed": (cv2.TM_CCOEFF_NORMED, False),
-    }
-
-    if m == "edge":
-        screen_edge = cv2.Canny(screen, 50, 150)
-        tmpl_edge = cv2.Canny(tmpl0, 50, 150)
-        cv_method = cv2.TM_CCOEFF_NORMED
-        better_is_lower = False
-        screen = screen_edge
-        tmpl0 = tmpl_edge
-        m = "edge"
-    elif m == "auto":
+    if m == "auto":
         return _match_template_auto(
             screen_bgr=screen_bgr,
             tmpl_bgr=tmpl_bgr,
@@ -230,7 +228,45 @@ def _match_template_core(
             roi=roi,
             scales=scales,
             max_results=max_results,
+            _pre_screen_roi=_pre_screen_roi,
+            _pre_roi_offset=_pre_roi_offset,
+            _pre_screen_gray=_pre_screen_gray,
+            _pre_tmpl_gray=_pre_tmpl_gray,
         )
+
+    if _pre_screen_roi is not None and _pre_roi_offset is not None:
+        screen_roi = _pre_screen_roi
+        ox, oy = _pre_roi_offset
+    else:
+        screen_roi, (ox, oy) = _crop_roi(screen_bgr, roi)
+
+    if grayscale:
+        screen = (
+            _pre_screen_gray
+            if _pre_screen_gray is not None
+            else _to_gray(cv2, screen_roi)
+        )
+        tmpl0 = (
+            _pre_tmpl_gray
+            if _pre_tmpl_gray is not None
+            else _to_gray(cv2, tmpl_bgr)
+        )
+    else:
+        screen = screen_roi
+        tmpl0 = tmpl_bgr
+
+    method_map = {
+        "sqdiff_normed": (cv2.TM_SQDIFF_NORMED, True),
+        "ccorr_normed": (cv2.TM_CCORR_NORMED, False),
+        "ccoeff_normed": (cv2.TM_CCOEFF_NORMED, False),
+    }
+
+    if m == "edge":
+        screen = cv2.Canny(screen, 50, 150)
+        tmpl0 = cv2.Canny(tmpl0, 50, 150)
+        cv_method = cv2.TM_CCOEFF_NORMED
+        better_is_lower = False
+        m = "edge"
     elif m in method_map:
         cv_method, better_is_lower = method_map[m]
     else:
@@ -247,32 +283,39 @@ def _match_template_core(
             continue
         if sf <= 0:
             continue
-        scale_list2.append(float(f"{sf:.4f}"))
+        scale_list2.append(round(sf, 4))
     if not scale_list2:
         scale_list2 = [1.0]
 
+    sh_, sw_ = screen.shape[:2]
+    tmpl_h0, tmpl_w0 = tmpl0.shape[:2]
+    max_k = max(1, int(max_results))
+    suppress_val = 1.0 if better_is_lower else -1.0
     candidates: list[MatchBox] = []
+
     for sf in scale_list2:
         if sf == 1.0:
+            tw_, th_ = tmpl_w0, tmpl_h0
+            if th_ > sh_ or tw_ > sw_:
+                continue
             tmpl = tmpl0
         else:
-            tw = max(1, int(round(tmpl0.shape[1] * sf)))
-            th = max(1, int(round(tmpl0.shape[0] * sf)))
+            tw_ = max(1, int(round(tmpl_w0 * sf)))
+            th_ = max(1, int(round(tmpl_h0 * sf)))
+            if th_ > sh_ or tw_ > sw_:
+                continue
             tmpl = cv2.resize(
                 tmpl0,
-                (tw, th),
+                (tw_, th_),
                 interpolation=cv2.INTER_AREA if sf < 1.0 else cv2.INTER_LINEAR,
             )
 
-        th_, tw_ = tmpl.shape[:2]
-        sh_, sw_ = screen.shape[:2]
-        if th_ > sh_ or tw_ > sw_:
-            continue
-
+        # Mutate fresh matchTemplate buffer in-place without redundant .copy()
         res = cv2.matchTemplate(screen, tmpl, cv_method)
-        res_work = res.copy()
-        for _ in range(max(1, int(max_results))):
-            min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(res_work)
+        half_tw = int(tw_ * 0.5)
+        half_th = int(th_ * 0.5)
+        for step_idx in range(max_k):
+            min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(res)
             if better_is_lower:
                 score0 = float(min_val)
                 loc = min_loc
@@ -298,14 +341,15 @@ def _match_template_core(
                 )
             )
 
-            x0 = max(0, x - int(tw_ * 0.5))
-            y0 = max(0, y - int(th_ * 0.5))
-            x1 = min(res_work.shape[1], x + int(tw_ * 0.5))
-            y1 = min(res_work.shape[0], y + int(th_ * 0.5))
-            res_work[y0:y1, x0:x1] = 1.0 if better_is_lower else -1.0
+            if step_idx + 1 < max_k:
+                x0 = max(0, x - half_tw)
+                y0 = max(0, y - half_th)
+                x1 = min(res.shape[1], x + half_tw)
+                y1 = min(res.shape[0], y + half_th)
+                res[y0:y1, x0:x1] = suppress_val
 
     candidates.sort(key=lambda b: float(b.score), reverse=True)
-    candidates = candidates[: max(1, int(max_results))]
+    candidates = candidates[:max_k]
 
     return candidates, {
         "method": m,
@@ -325,42 +369,85 @@ def _match_template_auto(
     roi: Optional[tuple[int, int, int, int]],
     scales: Optional[list[float]],
     max_results: int,
+    _pre_screen_roi: Any = None,
+    _pre_roi_offset: Optional[tuple[int, int]] = None,
+    _pre_screen_gray: Any = None,
+    _pre_tmpl_gray: Any = None,
 ) -> tuple[list[MatchBox], dict]:
     """
-    Auto mode: try multiple methods and pick the best result.
+    Auto mode: try multiple methods and pick the best result, sharing ROI crop
+    and grayscale buffers across fallback stages.
     """
     cv2, _ = _require_cv2()
 
-    # 1. Standard ccoeff_normed
-    matches, meta = _match_template_core(
+    if _pre_screen_roi is not None and _pre_roi_offset is not None:
+        screen_roi = _pre_screen_roi
+        roi_offset = _pre_roi_offset
+    else:
+        screen_roi, roi_offset = _crop_roi(screen_bgr, roi)
+
+    screen_gray = _pre_screen_gray
+    tmpl_gray = _pre_tmpl_gray
+    if grayscale:
+        if screen_gray is None:
+            screen_gray = _to_gray(cv2, screen_roi)
+        if tmpl_gray is None:
+            tmpl_gray = _to_gray(cv2, tmpl_bgr)
+
+    # 1. Standard ccoeff_normed (reuse scale=1.0 pass for Step 2 when default scale)
+    multi_scales = [0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25]
+    lower_threshold = threshold * 0.5
+    default_single_scale = not scales or scales == [1.0]
+
+    step1_matches, meta = _match_template_core(
         screen_bgr=screen_bgr,
         tmpl_bgr=tmpl_bgr,
-        threshold=threshold,
+        threshold=lower_threshold if default_single_scale else threshold,
         grayscale=grayscale,
         roi=roi,
         scales=scales or [1.0],
         method="ccoeff_normed",
         max_results=max_results,
+        _pre_screen_roi=screen_roi,
+        _pre_roi_offset=roi_offset,
+        _pre_screen_gray=screen_gray,
+        _pre_tmpl_gray=tmpl_gray,
     )
 
-    if matches and matches[0].score >= threshold:
+    high_matches = (
+        [m for m in step1_matches if m.score >= threshold]
+        if default_single_scale
+        else step1_matches
+    )
+    if high_matches and high_matches[0].score >= threshold:
+        meta["threshold"] = float(threshold)
         meta["auto_method_used"] = "ccoeff_normed"
-        return matches, meta
+        return high_matches, meta
 
-    # 2. Multi-scale ccoeff_normed
-    multi_scales = [0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25]
-    lower_threshold = threshold * 0.5
-
+    # 2. Multi-scale ccoeff_normed (skip redundant scale=1.0 when already computed)
+    remaining_scales = (
+        [s for s in multi_scales if s != 1.0] if default_single_scale else multi_scales
+    )
     matches, meta = _match_template_core(
         screen_bgr=screen_bgr,
         tmpl_bgr=tmpl_bgr,
         threshold=lower_threshold,
         grayscale=grayscale,
         roi=roi,
-        scales=multi_scales,
+        scales=remaining_scales,
         method="ccoeff_normed",
         max_results=max_results,
+        _pre_screen_roi=screen_roi,
+        _pre_roi_offset=roi_offset,
+        _pre_screen_gray=screen_gray,
+        _pre_tmpl_gray=tmpl_gray,
     )
+    if default_single_scale and step1_matches:
+        max_k = max(1, int(max_results))
+        matches = sorted(
+            [*step1_matches, *matches], key=lambda b: float(b.score), reverse=True
+        )[:max_k]
+    meta["scales"] = multi_scales
 
     if matches and matches[0].score >= lower_threshold:
         meta["auto_method_used"] = "ccoeff_normed_multiscale"
@@ -376,13 +463,22 @@ def _match_template_auto(
         scales=multi_scales,
         method="edge",
         max_results=max_results,
+        _pre_screen_roi=screen_roi,
+        _pre_roi_offset=roi_offset,
+        _pre_screen_gray=screen_gray,
+        _pre_tmpl_gray=tmpl_gray,
     )
 
     if edge_matches:
         edge_meta["auto_method_used"] = "edge_multiscale"
         return edge_matches, edge_meta
 
-    # 4. Shape matching
+    # 4. Shape matching (always uses grayscale; compute lazily if grayscale=False)
+    if screen_gray is None:
+        screen_gray = _to_gray(cv2, screen_roi)
+    if tmpl_gray is None:
+        tmpl_gray = _to_gray(cv2, tmpl_bgr)
+
     shape_matches, shape_meta = _match_template_shape(
         screen_bgr=screen_bgr,
         tmpl_bgr=tmpl_bgr,
@@ -390,6 +486,9 @@ def _match_template_auto(
         roi=roi,
         scales=multi_scales,
         max_results=max_results,
+        _pre_screen_gray=screen_gray,
+        _pre_tmpl_gray=tmpl_gray,
+        _pre_roi_offset=roi_offset,
     )
 
     if shape_matches:
@@ -478,6 +577,9 @@ def _find_icon_with_features_on_bgr(
     screen_bgr,
     ratio_thresh: float = 0.7,
     min_inliers: int = 0,
+    *,
+    _pre_tmpl_gray: Any = None,
+    _pre_screen_gray: Any = None,
 ) -> tuple[bool, Optional[np.ndarray], Optional[np.ndarray], int]:
     """
     Feature-based icon matching using SIFT.
@@ -490,8 +592,10 @@ def _find_icon_with_features_on_bgr(
     except Exception:
         return False, None, None, 0
 
-    tmpl_gray = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
-    screen_gray = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2GRAY)
+    tmpl_gray = _pre_tmpl_gray if _pre_tmpl_gray is not None else _to_gray(cv2, tmpl_bgr)
+    screen_gray = (
+        _pre_screen_gray if _pre_screen_gray is not None else _to_gray(cv2, screen_bgr)
+    )
 
     kp1, des1 = sift.detectAndCompute(tmpl_gray, None)
     kp2, des2 = sift.detectAndCompute(screen_gray, None)
@@ -576,12 +680,24 @@ def match_template_with_features(
     except Exception as e:
         return {"ok": False, "error": "decode_failed", "detail": str(e)}
 
+    cv2, _ = _require_cv2()
+    screen_roi, roi_offset = _crop_roi(screen_bgr, roi)
+    shared_tmpl_gray = _to_gray(cv2, tmpl_bgr) if (feature_enabled or grayscale) else None
+    shared_screen_gray = (
+        _to_gray(cv2, screen_roi) if (feature_enabled and not roi) or grayscale else None
+    )
+
     if feature_enabled:
+        full_screen_gray = (
+            shared_screen_gray if not roi else _to_gray(cv2, screen_bgr)
+        )
         ok, H, inlier_mask, good_count = _find_icon_with_features_on_bgr(
             tmpl_bgr,
             screen_bgr,
             ratio_thresh=float(feature_ratio_thresh),
             min_inliers=int(feature_min_inliers),
+            _pre_tmpl_gray=shared_tmpl_gray,
+            _pre_screen_gray=full_screen_gray,
         )
         if ok and H is not None and inlier_mask is not None:
             bbox = _bbox_from_homography(tmpl_bgr.shape, H)
@@ -611,16 +727,31 @@ def match_template_with_features(
                         "feature_score_thresh": float(feature_score_thresh),
                     }
 
-    return match_template(
-        screen_bytes,
-        template_bytes,
-        threshold=threshold,
-        grayscale=grayscale,
+    try:
+        thr = max(0.0, min(1.0, float(threshold)))
+    except Exception:
+        thr = 0.85
+
+    matches, meta = _match_template_core(
+        screen_bgr=screen_bgr,
+        tmpl_bgr=tmpl_bgr,
+        threshold=thr,
+        grayscale=bool(grayscale),
         roi=roi,
         scales=scales,
         method=method,
-        max_results=max_results,
+        max_results=int(max_results),
+        _pre_screen_roi=screen_roi,
+        _pre_roi_offset=roi_offset,
+        _pre_screen_gray=shared_screen_gray if grayscale else None,
+        _pre_tmpl_gray=shared_tmpl_gray if grayscale else None,
     )
+    return {
+        "ok": True,
+        **meta,
+        "count": len(matches),
+        "matches": [m.to_dict() for m in matches],
+    }
 
 
 def find_template_on_screen_with_fallback(
@@ -718,8 +849,13 @@ def find_template_on_screen_with_fallback(
 
     def ensure_abs(p):
         if p in (None, "./.recordings", ".recordings"):
+            from phone_pilot.core.storage import recordings_root
+
             return recordings_root(None)
         return pathlib.Path(p).expanduser().resolve()
+
+    shared_tmpl_gray = _to_gray(cv2, tmpl_bgr) if (feature_enabled or grayscale) else None
+    shared_screen_gray = _to_gray(cv2, screen_roi) if (feature_enabled or grayscale) else None
 
     # 1) Feature matching (SIFT) first
     sift_debug = None
@@ -732,6 +868,8 @@ def find_template_on_screen_with_fallback(
                 screen_roi,
                 ratio_thresh=float(feature_ratio_thresh),
                 min_inliers=int(feature_min_inliers),
+                _pre_tmpl_gray=shared_tmpl_gray,
+                _pre_screen_gray=shared_screen_gray,
             )
             inliers_val = int((inlier_mask.sum() if inlier_mask is not None else 0))
             feature_score = (
@@ -830,6 +968,10 @@ def find_template_on_screen_with_fallback(
         scales=scales,
         method=method,
         max_results=int(max_results),
+        _pre_screen_roi=screen_roi,
+        _pre_roi_offset=(ox, oy),
+        _pre_screen_gray=shared_screen_gray if grayscale else None,
+        _pre_tmpl_gray=shared_tmpl_gray if grayscale else None,
     )
     result = {
         "ok": True,

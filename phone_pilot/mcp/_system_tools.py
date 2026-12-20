@@ -11,14 +11,36 @@ from typing import Optional
 
 from phone_pilot.mcp.server import mcp
 from phone_pilot.mcp._helpers import get_driver, _resolve_device_serial
-from phone_pilot.android.device.utils import (
-    execute_shell,
-    get_clipboard_text,
-    get_device_model_and_version,
-    get_notifications,
-    set_airplane_mode,
-    set_wifi_enabled,
-)
+
+_LAZY_ANDROID_DEVICE_UTILS: dict[str, tuple[str, str]] = {
+    "execute_shell": ("phone_pilot.android.device.utils", "execute_shell"),
+    "get_clipboard_text": ("phone_pilot.android.device.utils", "get_clipboard_text"),
+    "get_device_model_and_version": (
+        "phone_pilot.android.device.utils",
+        "get_device_model_and_version",
+    ),
+    "get_notifications": ("phone_pilot.android.device.utils", "get_notifications"),
+    "set_airplane_mode": ("phone_pilot.android.device.utils", "set_airplane_mode"),
+    "set_wifi_enabled": ("phone_pilot.android.device.utils", "set_wifi_enabled"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_ANDROID_DEVICE_UTILS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod = importlib.import_module(target[0])
+    val = getattr(mod, target[1])
+    globals()[name] = val
+    return val
+
+
+def _and_util(name: str):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 
 @mcp.tool()
@@ -62,7 +84,7 @@ async def phone_read_clipboard(
             "error": "phone_read_clipboard supports Android, iOS, and HarmonyOS",
             "platform": plat,
         }
-    result = await asyncio.to_thread(get_clipboard_text, resolved)
+    result = await asyncio.to_thread(_and_util("get_clipboard_text"), resolved)
     result["device_serial"] = resolved
     result["platform"] = plat
     return result
@@ -102,7 +124,7 @@ async def phone_get_notifications(
             "error": "phone_get_notifications only supports Android and HarmonyOS",
             "platform": plat,
         }
-    result = await asyncio.to_thread(get_notifications, resolved)
+    result = await asyncio.to_thread(_and_util("get_notifications"), resolved)
     result["device_serial"] = resolved
     result["platform"] = plat
     return result
@@ -144,7 +166,7 @@ async def phone_toggle_wifi(
             "error": "phone_toggle_wifi only supports Android and HarmonyOS",
             "platform": plat,
         }
-    result = await asyncio.to_thread(set_wifi_enabled, resolved, enabled)
+    result = await asyncio.to_thread(_and_util("set_wifi_enabled"), resolved, enabled)
     result["device_serial"] = resolved
     result["platform"] = plat
     return result
@@ -186,7 +208,7 @@ async def phone_toggle_airplane(
             "error": "phone_toggle_airplane only supports Android and HarmonyOS",
             "platform": plat,
         }
-    result = await asyncio.to_thread(set_airplane_mode, resolved, enabled)
+    result = await asyncio.to_thread(_and_util("set_airplane_mode"), resolved, enabled)
     result["device_serial"] = resolved
     result["platform"] = plat
     return result
@@ -242,7 +264,9 @@ async def phone_execute_shell(
             "error": "phone_execute_shell supports Android, iOS, and HarmonyOS",
             "platform": plat,
         }
-    result = await asyncio.to_thread(execute_shell, resolved, command, timeout_s)
+    result = await asyncio.to_thread(
+        _and_util("execute_shell"), resolved, command, timeout_s
+    )
     result["device_serial"] = resolved
     return result
 
@@ -266,7 +290,7 @@ def _phone_get_device_info_sync(device_serial: Optional[str], platform: str) -> 
         model = ""
         os_version = ""
         if plat == "android":
-            model, os_version = get_device_model_and_version(resolved)
+            model, os_version = _and_util("get_device_model_and_version")(resolved)
         elif plat == "harmony":
             try:
                 info = driver.device_info()

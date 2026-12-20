@@ -262,6 +262,10 @@ def dump_ui_xml(
     }
 
 
+_NODE_TAG_RE = re.compile(r"<node\b[^>]*>")
+_ATTR_PAIR_RE = re.compile(r'\b([A-Za-z0-9_:-]+)="([^"]*)"')
+
+
 def _attr(xml: str, key: str) -> Optional[str]:
     """Extract attribute value from XML tag."""
     m = re.search(rf'\b{re.escape(key)}="([^"]*)"', xml)
@@ -271,52 +275,48 @@ def _attr(xml: str, key: str) -> Optional[str]:
     return val if val != "" else None
 
 
+def _parse_bool_val(v: Optional[str]) -> bool | None:
+    if v is None or v == "":
+        return None
+    vv = v.strip().lower()
+    if vv == "true":
+        return True
+    if vv == "false":
+        return False
+    return None
+
+
 def parse_uiautomator_nodes(xml: str) -> list[UINode]:
     """
     Parse <node ...> tags from uiautomator XML output.
 
-    The dump is often a single long line, so we use regex over the whole string.
+    Extracts all attribute pairs in a single regex pass per <node> tag instead
+    of 18 separate regex scans per node.
     """
     nodes: list[UINode] = []
     text = xml or ""
-    for m in re.finditer(r"<node\b[^>]*>", text):
-        tag = m.group(0)
-
-        def _bool_attr(k: str) -> bool | None:
-            """Parse boolean attribute value from XML tag."""
-            v = _attr(tag, k)
-            if v is None:
-                return None
-            vv = v.strip().lower()
-            if vv == "true":
-                return True
-            if vv == "false":
-                return False
-            return None
-
-        sc = _attr(tag, "scrollable")
-        if sc is None:
-            scrollable = None
-        else:
-            scrollable = sc.strip().lower() == "true"
+    for m in _NODE_TAG_RE.finditer(text):
+        attrs = dict(_ATTR_PAIR_RE.findall(m.group(0)))
+        sc = attrs.get("scrollable")
+        scrollable = None if not sc else (sc.strip().lower() == "true")
         nodes.append(
             UINode(
-                package=_attr(tag, "package"),
-                text=_attr(tag, "text"),
-                content_desc=_attr(tag, "content-desc"),
-                hint=_attr(tag, "hint-text") or _attr(tag, "hint"),
-                resource_id=_attr(tag, "resource-id"),
-                class_name=_attr(tag, "class"),
-                bounds=_attr(tag, "bounds"),
-                clickable=_bool_attr("clickable"),
-                enabled=_bool_attr("enabled"),
-                focusable=_bool_attr("focusable"),
-                focused=_bool_attr("focused"),
-                selected=_bool_attr("selected"),
-                checkable=_bool_attr("checkable"),
-                checked=_bool_attr("checked"),
-                long_clickable=_bool_attr("long-clickable"),
-                password=_bool_attr("password"),
+                package=attrs.get("package") or None,
+                text=attrs.get("text") or None,
+                content_desc=attrs.get("content-desc") or None,
+                hint=attrs.get("hint-text") or attrs.get("hint") or None,
+                resource_id=attrs.get("resource-id") or None,
+                class_name=attrs.get("class") or None,
+                bounds=attrs.get("bounds") or None,
+                clickable=_parse_bool_val(attrs.get("clickable")),
+                enabled=_parse_bool_val(attrs.get("enabled")),
+                focusable=_parse_bool_val(attrs.get("focusable")),
+                focused=_parse_bool_val(attrs.get("focused")),
+                selected=_parse_bool_val(attrs.get("selected")),
+                checkable=_parse_bool_val(attrs.get("checkable")),
+                checked=_parse_bool_val(attrs.get("checked")),
+                long_clickable=_parse_bool_val(attrs.get("long-clickable")),
+                password=_parse_bool_val(attrs.get("password")),
                 scrollable=scrollable,
             )
         )

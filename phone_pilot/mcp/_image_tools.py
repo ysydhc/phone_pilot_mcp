@@ -7,7 +7,21 @@ import pathlib
 
 from phone_pilot.mcp.server import mcp
 from phone_pilot.mcp._helpers import get_skills, _resolve_device_serial
-from phone_pilot.core.resource import resolve_or_cache_path
+
+
+def __getattr__(name: str):
+    if name == "resolve_or_cache_path":
+        from phone_pilot.core.resource import resolve_or_cache_path as fn
+
+        globals()[name] = fn
+        return fn
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _resolve_or_cache_path(path: str) -> str:
+    if "resolve_or_cache_path" in globals():
+        return globals()["resolve_or_cache_path"](path)
+    return __getattr__("resolve_or_cache_path")(path)
 
 
 def _resolve_skills_and_platform(device_serial: str, platform: str):
@@ -49,7 +63,7 @@ def _phone_find_image_sync(
         return {"ok": False, "error": f"threshold must be 0.0-1.0, got {threshold}"}
     try:
         try:
-            template_path = resolve_or_cache_path(template_path)
+            template_path = _resolve_or_cache_path(template_path)
         except Exception as e:
             return {
                 "ok": False,
@@ -204,7 +218,7 @@ def _phone_compare_screenshot_sync(
         return {"ok": False, "error": f"threshold must be 0.0-1.0, got {threshold}"}
     try:
         try:
-            baseline_path = resolve_or_cache_path(baseline_path)
+            baseline_path = _resolve_or_cache_path(baseline_path)
         except Exception as e:
             return {
                 "ok": False,
