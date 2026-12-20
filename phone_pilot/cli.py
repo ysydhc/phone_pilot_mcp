@@ -164,7 +164,7 @@ def _run_cov_cli(argv: list[str]) -> int:
     p_col.add_argument("--out", default="", help="Output standalone HTML report path.")
     p_col.add_argument("--json-out", default="", help="Output structured JSON report path.")
     p_col.add_argument("--run-dir", default="", help="RunSession dir to save diff_coverage.json for 4-in-1 report.")
-    p_col.add_argument("--min-diff-cov", type=float, default=0.0, help="Fail with exit 2 if merged diff % < threshold.")
+    p_col.add_argument("--min-diff-cov", type=float, default=0.0, help="Fail with exit 2 if merged diff %% < threshold.")
     p_col.add_argument("--json", action="store_true", help="Print full JSON report to stdout.")
 
     ns = p.parse_args(argv)

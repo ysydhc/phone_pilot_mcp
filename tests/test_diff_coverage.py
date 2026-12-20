@@ -712,4 +712,27 @@ def test_macho_covmap_header_parser_thin_fat_mmap_and_low_heap(tmp_path: Path, m
     assert peak_i < 32 * 1024, f"Expected <32KB heap peak, got {peak_i} bytes"
 
 
+def test_cov_and_all_cli_subcommands_help_format_cleanly(capsys):
+    """Ensure all CLI --help flags (especially `cov collect --help` with `%`) render cleanly on Python 3.13+."""
+    import pytest
+
+    for help_argv in (
+        ["--help"],
+        ["cov", "--help"],
+        ["cov", "ping", "--help"],
+        ["cov", "collect", "--help"],
+        ["gc", "--help"],
+        ["runs", "gc", "--help"],
+        ["cache", "gc", "--help"],
+        ["dashboard", "--help"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(help_argv)
+        assert exc_info.value.code == 0, f"Unexpected exit code for {help_argv}: {exc_info.value.code}"
+
+    captured = capsys.readouterr().out
+    assert "Fail with exit 2 if merged diff % < threshold." in captured
+
+
+
 
