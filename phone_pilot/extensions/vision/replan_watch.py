@@ -352,7 +352,11 @@ def smart_wait_with_replan(
         or "default"
     )
     ring = get_device_frame_ring(serial)
-    poller = ensure_android_frame_stream(serial, wait_first_frame_s=0.6) if (prefer_stream and serial != "default") else None
+    poller = (
+        ensure_android_frame_stream(serial, wait_first_frame_s=1.8)
+        if (prefer_stream and serial != "default")
+        else None
+    )
     stream_live = bool(poller is not None and poller.is_alive())
 
     def _grab() -> bytes | None:

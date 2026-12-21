@@ -310,6 +310,7 @@ class MJPEGStreamPoller:
 
 _DEVICE_RINGS: dict[str, FrameRing] = {}
 _SCRCPY_POLLERS: dict[str, "ScrcpyFramePoller"] = {}
+_PUSHED_JAR_MTIME: dict[str, int] = {}
 _RINGS_LOCK = threading.Lock()
 
 
@@ -430,16 +431,20 @@ class ScrcpyFramePoller:
         self._stop_event.clear()
         scid = f"{random.randint(1, 0x7FFFFFFF):08x}"
         try:
-            push_res = subprocess.run(
-                self._adb_cmd("push", self._server_jar, self.REMOTE_JAR_PATH),
-                check=False,
-                capture_output=True,
-                timeout=5.0,
-                stdin=subprocess.DEVNULL,
-            )
-            if push_res.returncode != 0:
-                self.last_error = "adb_push_failed"
-                return False
+            jar_mtime = int(os.stat(self._server_jar).st_mtime_ns)
+            if _PUSHED_JAR_MTIME.get(self.device_serial) != jar_mtime:
+                push_res = subprocess.run(
+                    self._adb_cmd("push", self._server_jar, self.REMOTE_JAR_PATH),
+                    check=False,
+                    capture_output=True,
+                    timeout=5.0,
+                    stdin=subprocess.DEVNULL,
+                )
+                if push_res.returncode != 0:
+                    self.last_error = "adb_push_failed"
+                    return False
+                if self.device_serial:
+                    _PUSHED_JAR_MTIME[self.device_serial] = jar_mtime
 
             fwd_res = subprocess.run(
                 self._adb_cmd("forward", "tcp:0", f"localabstract:scrcpy_{scid}"),
