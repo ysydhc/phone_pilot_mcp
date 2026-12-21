@@ -266,27 +266,52 @@ class MJPEGStreamPoller:
         self.connect_timeout_s = connect_timeout_s
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self.frames_received: int = 0
+        self.last_error: str = ""
 
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
+    def is_alive(self) -> bool:
+        return bool(
+            self._thread is not None
+            and self._thread.is_alive()
+            and not self._stop_event.is_set()
+        )
+
+    def start(self, *, wait_first_frame_s: float = 0.0) -> bool:
+        if self.is_alive():
+            return True
         self._stop_event.clear()
+        before_seq = self.ring.latest().seq if self.ring.latest() is not None else 0
         self._thread = threading.Thread(target=self._run, name="pp-mjpeg-ring", daemon=True)
         self._thread.start()
+        if wait_first_frame_s > 0:
+            deadline = time.monotonic() + float(wait_first_frame_s)
+            while time.monotonic() < deadline:
+                cur = self.ring.latest()
+                if cur is not None and cur.seq > before_seq:
+                    return True
+                if not self.is_alive():
+                    break
+                time.sleep(0.02)
+            self.last_error = self.last_error or "mjpeg_first_frame_timeout"
+            self.stop()
+            return False
+        return True
 
     def stop(self, timeout_s: float = 1.0) -> None:
         self._stop_event.set()
-        if self._thread is not None:
+        if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=timeout_s)
-            self._thread = None
+        self._thread = None
 
     def _run(self) -> None:
         buf = bytearray()
         try:
             req = urllib.request.Request(self.url)
             with urllib.request.urlopen(req, timeout=self.connect_timeout_s) as resp:
+                # Prefer read1() over read(16384) so static screens never stall waiting to fill 16KB
+                read1_fn = getattr(resp, "read1", None) or getattr(getattr(resp, "fp", None), "read1", None)
                 while not self._stop_event.is_set():
-                    chunk = resp.read(16384)
+                    chunk = read1_fn(65536) if callable(read1_fn) else resp.read(16384)
                     if not chunk:
                         break
                     buf.extend(chunk)
@@ -303,13 +328,16 @@ class MJPEGStreamPoller:
                             break
                         jpeg_bytes = bytes(buf[soi : eoi + 2])
                         del buf[: eoi + 2]
+                        self.frames_received += 1
                         self.ring.push(jpeg_bytes, captured_mono=time.monotonic())
-        except Exception:
+        except Exception as exc:
+            self.last_error = str(exc)
             return
 
 
 _DEVICE_RINGS: dict[str, FrameRing] = {}
 _SCRCPY_POLLERS: dict[str, "ScrcpyFramePoller"] = {}
+_MJPEG_POLLERS: dict[str, MJPEGStreamPoller] = {}
 _PUSHED_JAR_MTIME: dict[str, int] = {}
 _RINGS_LOCK = threading.Lock()
 
@@ -756,7 +784,59 @@ def get_fresh_ring_frame_bytes(
         return out.getvalue()
 
 
+def ensure_ios_frame_stream(
+    device_serial: str,
+    *,
+    wait_first_frame_s: float = 1.8,
+) -> MJPEGStreamPoller | None:
+    """Start or reuse a persistent WDA MJPEG ``MJPEGStreamPoller`` for iOS ``device_serial``."""
+    if os.environ.get("PHONE_PILOT_IOS_FRAME_RING", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    key = (device_serial or "").strip()
+    if not key:
+        return None
+    ring = get_device_frame_ring(key)
+    with _RINGS_LOCK:
+        existing = _MJPEG_POLLERS.get(key)
+        if existing is not None and existing.is_alive():
+            return existing
+
+    try:
+        from phone_pilot.ios import wda_bridge
+        from phone_pilot.ios.pmd import utils as pmd_utils
+
+        if pmd_utils.detect_form_factor(key) == "real":
+            wda_bridge.ensure_real_device_wda_forward(key)
+        mjpeg_url = wda_bridge.wda_mjpeg_url(key)
+    except Exception:
+        return None
+
+    poller = MJPEGStreamPoller(mjpeg_url, ring, connect_timeout_s=2.0)
+    with _RINGS_LOCK:
+        _MJPEG_POLLERS[key] = poller
+    if poller.start(wait_first_frame_s=wait_first_frame_s):
+        return poller
+    with _RINGS_LOCK:
+        if _MJPEG_POLLERS.get(key) is poller:
+            _MJPEG_POLLERS.pop(key, None)
+    return None
+
+
+def stop_ios_frame_stream(device_serial: str | None = None) -> None:
+    """Stop active iOS ``MJPEGStreamPoller`` instance(s)."""
+    with _RINGS_LOCK:
+        if device_serial is None:
+            pollers = list(_MJPEG_POLLERS.values())
+            _MJPEG_POLLERS.clear()
+        else:
+            p = _MJPEG_POLLERS.pop((device_serial or "").strip(), None)
+            pollers = [p] if p is not None else []
+    for p in pollers:
+        p.stop()
+
+
 atexit.register(stop_android_frame_stream)
+atexit.register(stop_ios_frame_stream)
 
 
 def get_device_frame_ring(device_key: str, *, capacity: int = 2) -> FrameRing:
@@ -795,14 +875,24 @@ def wait_for_frame_delta(
     plat = str(getattr(driver, "platform", "") or "").lower()
     ring = get_device_frame_ring(serial)
 
-    stream_live = False
+    stream_via = ""
     with _RINGS_LOCK:
         poller = _SCRCPY_POLLERS.get(serial)
         if poller is not None and poller.is_alive():
-            stream_live = True
-    if not stream_live and prefer_stream and serial != "default" and plat in ("", "android") and not callable(ctx_or_driver):
-        started = ensure_android_frame_stream(serial, wait_first_frame_s=0.8)
-        stream_live = bool(started is not None and started.is_alive())
+            stream_via = "scrcpy_ring"
+        m_poller = _MJPEG_POLLERS.get(serial)
+        if not stream_via and m_poller is not None and m_poller.is_alive():
+            stream_via = "wda_mjpeg_ring"
+    if not stream_via and prefer_stream and serial != "default" and not callable(ctx_or_driver):
+        if plat == "ios":
+            started_m = ensure_ios_frame_stream(serial, wait_first_frame_s=1.5)
+            if started_m is not None and started_m.is_alive():
+                stream_via = "wda_mjpeg_ring"
+        elif plat in ("", "android"):
+            started = ensure_android_frame_stream(serial, wait_first_frame_s=0.8)
+            if started is not None and started.is_alive():
+                stream_via = "scrcpy_ring"
+    stream_live = bool(stream_via)
 
     def _grab() -> bytes | None:
         scr = getattr(driver, "screen", None)
@@ -831,14 +921,14 @@ def wait_for_frame_delta(
         return {
             "ok": False,
             "changed": False,
-            "via": "scrcpy_ring" if stream_live else "discrete_poll",
+            "via": stream_via if stream_live else "discrete_poll",
             "elapsed_ms": elapsed_ms,
             "reason": "timeout_no_frame_delta",
         }
     return {
         "ok": True,
         "changed": True,
-        "via": "scrcpy_ring" if stream_live else "discrete_poll",
+        "via": stream_via if stream_live else "discrete_poll",
         "seq": sample.seq,
         "delta_score": sample.delta_score,
         "changed_bbox": list(sample.changed_bbox) if sample.changed_bbox else None,

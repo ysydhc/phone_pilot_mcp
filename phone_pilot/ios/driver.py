@@ -374,9 +374,17 @@ class iOSScreenDriver:
                     reason="screenrecord_real_device_requires_ffmpeg",
                     hint="Install ffmpeg (e.g. `brew install ffmpeg`) to record physical iOS devices via WDA MJPEG.",
                 )
+            explicit_mjpeg = kwargs.get("mjpeg_url")
             mjpeg_url = str(
-                kwargs.get("mjpeg_url") or wda_bridge.wda_mjpeg_url(self._serial)
+                explicit_mjpeg or wda_bridge.wda_mjpeg_url(self._serial)
             ).strip()
+            if (
+                not explicit_mjpeg
+                and not kwargs.get("skip_probe", False)
+                and not self._probe_tcp_endpoint(mjpeg_url)
+            ):
+                wda_bridge._try_bootstrap_real_device_wda(self._serial)
+                mjpeg_url = str(wda_bridge.wda_mjpeg_url(self._serial)).strip()
             if not kwargs.get("skip_probe", False) and not self._probe_tcp_endpoint(
                 mjpeg_url
             ):
@@ -397,6 +405,17 @@ class iOSScreenDriver:
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                ]
+                if mjpeg_url.startswith(("http://", "https://")):
+                    cmd += [
+                        "-reconnect",
+                        "1",
+                        "-reconnect_streamed",
+                        "1",
+                        "-reconnect_delay_max",
+                        "2",
+                    ]
+                cmd += [
                     "-f",
                     "mjpeg",
                     "-use_wallclock_as_timestamps",
@@ -499,13 +518,22 @@ class iOSScreenDriver:
             except Exception:
                 truncated = False
         try:
-            if engine == "wda_mjpeg_ffmpeg" and getattr(proc, "stdin", None) is not None:
+            if (
+                engine == "wda_mjpeg_ffmpeg"
+                and not isinstance(proc.poll(), int)
+                and getattr(proc, "stdin", None) is not None
+            ):
                 try:
                     proc.stdin.write(b"q\n")
                     proc.stdin.flush()
                 except Exception:
                     pass
-            proc.send_signal(signal.SIGINT)
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            if not isinstance(proc.poll(), int):
+                proc.send_signal(signal.SIGINT)
             try:
                 proc.wait(timeout=10)
             except Exception:
@@ -540,12 +568,13 @@ class iOSScreenDriver:
 
 
 class iOSUIDriver:
-    """iOS UIDriver — primary engine WDA source/automator. A1: stubs only."""
+    """iOS UIDriver — primary engine WDA source/automator."""
 
     def __init__(self, device_serial: str) -> None:
         self._serial = device_serial
         self._scale_cache: Optional[float] = None
         self._screen_size_cache: Optional[tuple[int, int]] = None
+        self._last_dump_error: str = ""
 
     def _get_scale(self) -> float:
         """Get scale factor (physical pixels / logical points). Cached."""
@@ -553,7 +582,8 @@ class iOSUIDriver:
             return self._scale_cache
 
         def _do(client):
-            return float(getattr(client, "scale", 1.0) or 1.0)
+            raw_s = getattr(client, "scale", 1.0)
+            return float(raw_s) if isinstance(raw_s, (int, float)) and raw_s > 0 else 1.0
 
         res = _wda_call(self._serial, _do)
         if isinstance(res, (int, float)) and res > 0:
@@ -568,14 +598,45 @@ class iOSUIDriver:
             if self._scale_cache is None:
                 try:
                     s = getattr(client, "scale", 1.0)
-                    if s:
+                    if isinstance(s, (int, float)) and s > 0:
                         self._scale_cache = float(s)
                 except Exception:
                     pass
-            return client.source(format="json")
+            try:
+                return client.source(format="json")
+            except Exception as src_exc:
+                msg_low = str(src_exc).lower()
+                if any(
+                    k in msg_low
+                    for k in (
+                        "snapshot",
+                        "quiescen",
+                        "idle",
+                        "timed out",
+                        "timeout",
+                        "http 500",
+                    )
+                ):
+                    self._last_dump_error = "ui_not_idle"
+                raise
 
         def _compute() -> str:
-            result = _wda_call(self._serial, _do)
+            self._last_dump_error = ""
+            try:
+                result = _wda_call(self._serial, _do)
+            except Exception as call_exc:
+                if not self._last_dump_error:
+                    msg_l = str(call_exc).lower()
+                    if any(k in msg_l for k in ("snapshot", "quiescen", "idle", "timed out", "timeout")):
+                        self._last_dump_error = "ui_not_idle"
+                raise _EmptyWdaSourceError(str(call_exc)) from call_exc
+            if isinstance(result, dict) and result.get("ok") is False:
+                det = str(result.get("detail") or result.get("error") or "").lower()
+                if any(k in det for k in ("snapshot", "quiescen", "idle", "timed out", "timeout")):
+                    self._last_dump_error = "ui_not_idle"
+                else:
+                    self._last_dump_error = str(result.get("error") or "wda_source_failed")
+                raise _EmptyWdaSourceError(self._last_dump_error)
             if isinstance(result, dict) and "type" in result:
                 import json as _json
 
@@ -759,31 +820,87 @@ class iOSAppDriver:
         exe = pmd_utils.pmd_executable()
         return pmd_runner.run([exe, *args, "--udid", self._serial], timeout_s=timeout_s)
 
+    @staticmethod
+    def _is_pmd_tunnel_or_cli_error(proc) -> bool:
+        blob = f"{getattr(proc, 'stdout', '') or ''}\n{getattr(proc, 'stderr', '') or ''}".lower()
+        return any(
+            marker in blob
+            for marker in (
+                "unable to connect to tunneld",
+                "tunneld is not running",
+                "no such option",
+                "error: invalid value",
+                "remotexpc",
+            )
+        )
+
+    def _list_packages_via_devicectl(self, include_system: bool = False) -> list[str]:
+        import json as _json
+        import tempfile
+
+        tmp_f = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+        tmp_p = pathlib.Path(tmp_f.name)
+        tmp_f.close()
+        try:
+            cmd = [
+                *pmd_utils.devicectl_prefix(),
+                "device",
+                "info",
+                "apps",
+                "--device",
+                self._serial,
+                "--json-output",
+                str(tmp_p),
+            ]
+            if include_system:
+                cmd.append("--include-all-apps")
+            proc = pmd_runner.run(cmd, timeout_s=12.0)
+            if proc.returncode == 0 and tmp_p.is_file():
+                payload = _json.loads(tmp_p.read_text(encoding="utf-8", errors="replace") or "{}")
+                apps = ((payload.get("result") or {}).get("apps")) or []
+                out = [
+                    str(a.get("bundleIdentifier")).strip()
+                    for a in apps
+                    if isinstance(a, dict) and a.get("bundleIdentifier")
+                ]
+                if out:
+                    return out
+        except Exception:
+            pass
+        finally:
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return []
+
     def list_packages(self, include_system: bool = False) -> list[str]:
-        """List installed bundle IDs. simctl on simulators, pymobiledevice3 on real devices."""
+        """List installed bundle IDs. simctl on simulators, pymobiledevice3 / devicectl on real devices."""
         import json as _json
 
-        try:
-            if self._is_sim():
-                # `simctl listapps <udid>` emits a plist-like dict; bundle IDs are the keys.
+        if self._is_sim():
+            try:
                 proc = self._simctl(["listapps", self._serial])
                 return _parse_simctl_listapps(proc.stdout or "", include_system)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("simctl list_packages failed: %s", exc)
+                return []
+
+        try:
             args = ["apps", "list"]
             if not include_system:
-                args.append("--no-system")
+                args.extend(["--type", "User"])
             proc = self._pmd(args)
+            if proc.returncode == 0 and not self._is_pmd_tunnel_or_cli_error(proc):
+                data = _json.loads(proc.stdout or "")
+                if isinstance(data, dict) and data:
+                    return list(data.keys())
+                if isinstance(data, list) and data:
+                    return [str(x) for x in data]
         except Exception as exc:  # noqa: BLE001
-            logger.debug("list_packages failed: %s", exc)
-            return []
-        try:
-            data = _json.loads(proc.stdout or "")
-        except (ValueError, TypeError):
-            return []
-        if isinstance(data, dict):
-            return list(data.keys())
-        if isinstance(data, list):
-            return [str(x) for x in data]
-        return []
+            logger.debug("pmd list_packages failed, trying devicectl: %s", exc)
+
+        return self._list_packages_via_devicectl(include_system=include_system)
 
     def _refresh_wda_after_app_change(
         self, package: Optional[str] = None, *, activate: bool = False
@@ -814,45 +931,93 @@ class iOSAppDriver:
         activity: Optional[str] = None,
         args: Optional[list[str]] = None,
     ) -> dict:
-        """Launch an app by bundle ID. activity ignored on iOS. Form-factor split."""
+        """Launch an app by bundle ID (simctl / pymobiledevice3 / CoreDevice devicectl)."""
         extra_args = [str(a) for a in args] if args else []
-        try:
-            if self._is_sim():
+        if self._is_sim():
+            try:
                 proc = self._simctl(["launch", self._serial, package, *extra_args])
-                engine = "simctl"
-            else:
-                proc = self._pmd(
-                    ["developer", "dvt", "launch", package, *extra_args]
-                )
-                engine = "pymobiledevice3"
-        except Exception as exc:  # noqa: BLE001
-            return _err("launch_failed", package=package, detail=str(exc))
-        if proc.returncode != 0:
-            return _err("launch_failed", package=package, detail=proc.stderr or "")
-        res: dict = {"ok": True, "package": package, "engine": engine}
-        if extra_args:
-            res["args"] = extra_args
-        if res.get("ok"):
+            except Exception as exc:  # noqa: BLE001
+                return _err("launch_failed", package=package, detail=str(exc))
+            if proc.returncode != 0:
+                return _err("launch_failed", package=package, detail=proc.stderr or "")
+            res_sim: dict = {"ok": True, "package": package, "engine": "simctl"}
+            if extra_args:
+                res_sim["args"] = extra_args
             self._refresh_wda_after_app_change(package, activate=True)
-        return res
+            return res_sim
+
+        pmd_err_detail = ""
+        need_devicectl = False
+        try:
+            proc = self._pmd(["developer", "dvt", "launch", package, *extra_args])
+            if proc.returncode == 0 and not self._is_pmd_tunnel_or_cli_error(proc):
+                res_pmd: dict = {"ok": True, "package": package, "engine": "pymobiledevice3"}
+                if extra_args:
+                    res_pmd["args"] = extra_args
+                self._refresh_wda_after_app_change(package, activate=True)
+                return res_pmd
+            pmd_err_detail = (proc.stderr or proc.stdout or "").strip()
+            need_devicectl = self._is_pmd_tunnel_or_cli_error(proc)
+        except Exception as exc:  # noqa: BLE001
+            pmd_err_detail = str(exc)
+            need_devicectl = "pymobiledevice3 not found" in pmd_err_detail.lower()
+
+        if need_devicectl:
+            try:
+                d_cmd = [*pmd_utils.devicectl_prefix(), "device", "process", "launch", "--device", self._serial, package]
+                if extra_args:
+                    d_cmd.extend(["--", *extra_args])
+                d_proc = pmd_runner.run(d_cmd, timeout_s=15.0)
+                if d_proc.returncode == 0:
+                    res_dc: dict = {"ok": True, "package": package, "engine": "devicectl"}
+                    if extra_args:
+                        res_dc["args"] = extra_args
+                    self._refresh_wda_after_app_change(package, activate=True)
+                    return res_dc
+                pmd_err_detail = (d_proc.stderr or d_proc.stdout or pmd_err_detail).strip()
+            except Exception as exc2:  # noqa: BLE001
+                pmd_err_detail = str(exc2)
+
+        return _err("launch_failed", package=package, detail=pmd_err_detail)
 
     def force_stop(self, package: str) -> dict:
-        """Force stop an app. Form-factor split (simctl terminate / pmd kill)."""
-        try:
-            if self._is_sim():
+        """Force stop an app (simctl terminate / pmd kill / WDA or devicectl fallback)."""
+        if self._is_sim():
+            try:
                 proc = self._simctl(["terminate", self._serial, package])
-                engine = "simctl"
-            else:
-                proc = self._pmd(["developer", "dvt", "kill", package])
-                engine = "pymobiledevice3"
-        except Exception as exc:  # noqa: BLE001
-            return _err("force_stop_failed", package=package, detail=str(exc))
-        if proc.returncode != 0:
-            return _err("force_stop_failed", package=package, detail=proc.stderr or "")
-        res = {"ok": True, "package": package, "engine": engine}
-        if res.get("ok"):
+            except Exception as exc:  # noqa: BLE001
+                return _err("force_stop_failed", package=package, detail=str(exc))
+            if proc.returncode != 0:
+                return _err("force_stop_failed", package=package, detail=proc.stderr or "")
             self._refresh_wda_after_app_change(package, activate=False)
-        return res
+            return {"ok": True, "package": package, "engine": "simctl"}
+
+        pmd_err_detail = ""
+        need_fallback = False
+        try:
+            proc = self._pmd(["developer", "dvt", "kill", package])
+            if proc.returncode == 0 and not self._is_pmd_tunnel_or_cli_error(proc):
+                self._refresh_wda_after_app_change(package, activate=False)
+                return {"ok": True, "package": package, "engine": "pymobiledevice3"}
+            pmd_err_detail = (proc.stderr or proc.stdout or "").strip()
+            need_fallback = self._is_pmd_tunnel_or_cli_error(proc)
+        except Exception as exc:  # noqa: BLE001
+            pmd_err_detail = str(exc)
+            need_fallback = "pymobiledevice3 not found" in pmd_err_detail.lower()
+
+        if need_fallback:
+            # Prefer live WDA app_terminate when connected (zero pid-lookup overhead)
+            if self._serial in wda_bridge._cache:
+                cached = wda_bridge._cache.get(self._serial)
+                term_fn = getattr(cached, "app_terminate", None)
+                if callable(term_fn):
+                    try:
+                        term_fn(package)
+                        self._refresh_wda_after_app_change(package, activate=False)
+                        return {"ok": True, "package": package, "engine": "wda"}
+                    except Exception:
+                        pass
+        return _err("force_stop_failed", package=package, detail=pmd_err_detail)
 
     def clear_data(self, package: str) -> dict:
         """Clear application data. iOS v1: not_supported (no direct API; see design §4.4)."""
@@ -994,8 +1159,8 @@ class iOSDriver:
                 before = info.get("bundleId", "") if isinstance(info, dict) else ""
             except Exception:
                 before = ""
-            # left-edge swipe back
-            client.swipe(0, 400, 200, 400, 0.2)
+            # left-edge swipe back (start slightly inside bezel so UIScreenEdgePanGestureRecognizer triggers)
+            client.swipe(4, 400, 260, 400, 0.2)
             after = ""
             try:
                 info2 = client.app_current()
@@ -1014,12 +1179,15 @@ class iOSDriver:
         return res
 
     def go_recents(self) -> dict:
-        """Navigate to App Switcher / recent apps screen."""
+        """Navigate to App Switcher / recent apps screen (in WDA logical points)."""
 
         def _do(client):
             w, h = self._screen.get_screen_size()
-            # swipe up from bottom center and pause
-            client.swipe(w // 2, h - 10, w // 2, int(h * 0.6), 0.5)
+            raw_s = getattr(client, "scale", 1.0)
+            scale = float(raw_s) if isinstance(raw_s, (int, float)) and raw_s > 0 else 1.0
+            pt_w = _to_pt(w, scale)
+            pt_h = _to_pt(h, scale)
+            client.swipe(pt_w // 2, max(1, pt_h - 8), pt_w // 2, int(pt_h * 0.6), 0.5)
             return {"ok": True, "engine": "wda_gesture"}
 
         result = _wda_call(self._device_serial, _do)

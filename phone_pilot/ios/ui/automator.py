@@ -96,6 +96,8 @@ def parse_wda_source(source: Union[str, dict], scale: float = 1.0) -> list[dict]
     coordinates are converted from WDA points to physical pixels.
     """
     root = _as_dict(source)
+    if not root:
+        return []
     out: list[dict] = []
 
     def _walk(node: dict) -> None:

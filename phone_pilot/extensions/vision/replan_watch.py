@@ -341,6 +341,7 @@ def smart_wait_with_replan(
     """
     from phone_pilot.core.capture.frame_ring import (
         ensure_android_frame_stream,
+        ensure_ios_frame_stream,
         get_device_frame_ring,
     )
 
@@ -351,13 +352,19 @@ def smart_wait_with_replan(
         or getattr(driver, "_device_serial", "")
         or "default"
     )
+    plat = str(getattr(driver, "platform", "") or "").lower()
     ring = get_device_frame_ring(serial)
-    poller = (
-        ensure_android_frame_stream(serial, wait_first_frame_s=1.8)
-        if (prefer_stream and serial != "default")
-        else None
-    )
-    stream_live = bool(poller is not None and poller.is_alive())
+    stream_via = ""
+    if prefer_stream and serial != "default" and not callable(ctx_or_driver):
+        if plat == "ios":
+            m_poller = ensure_ios_frame_stream(serial, wait_first_frame_s=1.8)
+            if m_poller is not None and m_poller.is_alive():
+                stream_via = "wda_mjpeg_ring"
+        else:
+            s_poller = ensure_android_frame_stream(serial, wait_first_frame_s=1.8)
+            if s_poller is not None and s_poller.is_alive():
+                stream_via = "scrcpy_ring"
+    stream_live = bool(stream_via)
 
     def _grab() -> bytes | None:
         scr = getattr(driver, "screen", None)
@@ -402,7 +409,7 @@ def smart_wait_with_replan(
         "known_video_areas": [list(b) for b in eff_watch.changing_areas],
         "replans_skipped": eff_watch.replans_skipped,
         "frames_inspected": mon.frames_inspected,
-        "via": "scrcpy_ring" if stream_live else "discrete_poll",
+        "via": stream_via if stream_live else "discrete_poll",
         "elapsed_ms": elapsed_ms,
         "popup_dismiss": popup_result,
     }

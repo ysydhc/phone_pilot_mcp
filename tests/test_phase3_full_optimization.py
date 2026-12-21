@@ -230,6 +230,7 @@ def test_scrcpy_frame_poller_mjpeg_reader_and_smart_wait_replan_interrupt() -> N
 
 def test_zero_llm_pure_graphic_icon_detector_and_tap_text_fallback() -> None:
     png = _make_canvas_icons_png(540, 1200)
+    detect_pure_graphic_icons(png, max_icons=2)  # warm lazy cv2/numpy import
     t0 = time.monotonic()
     icons = detect_pure_graphic_icons(png, max_icons=8)
     elapsed_ms = (time.monotonic() - t0) * 1000.0

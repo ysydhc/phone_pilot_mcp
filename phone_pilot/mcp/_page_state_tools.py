@@ -501,6 +501,13 @@ def _collect_page_elements(
     """
     try:
         nodes = driver.ui.dump_ui_nodes()
+        if (
+            not nodes
+            and allow_ocr_fallback
+            and str(getattr(getattr(driver, "ui", None), "_last_dump_error", "") or "").lower()
+            == "ui_not_idle"
+        ):
+            raise RuntimeError("ui_not_idle")
     except Exception as dump_exc:
         err_msg = str(dump_exc).lower()
         last_err = str(getattr(getattr(driver, "ui", None), "_last_dump_error", "") or "").lower()

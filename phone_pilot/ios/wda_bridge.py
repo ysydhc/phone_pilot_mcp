@@ -319,12 +319,21 @@ def ensure_real_device_wda_forward(
     local_wda = wda_port or allocate_wda_port(serial, base_port=8200, span=100)
     local_mjpeg = mjpeg_port or (local_wda + 1000)
 
-    iproxy = shutil.which("iproxy")
+    iproxy = shutil.which("iproxy") or (
+        "/opt/homebrew/bin/iproxy" if os.path.isfile("/opt/homebrew/bin/iproxy") else None
+    )
     pmd_exe: Optional[str] = None
     try:
         pmd_exe = pmd_utils.pmd_executable()
     except Exception:
-        pmd_exe = None
+        for cand_pmd in (
+            os.path.expanduser("~/.local/bin/pymobiledevice3"),
+            os.path.expanduser("~/miniconda3/bin/pymobiledevice3"),
+            "/opt/homebrew/bin/pymobiledevice3",
+        ):
+            if os.path.isfile(cand_pmd) and os.access(cand_pmd, os.X_OK):
+                pmd_exe = cand_pmd
+                break
 
     def _build_fwd_cmd(local_p: int, remote_p: int) -> Optional[list[str]]:
         if pmd_exe:
@@ -568,6 +577,12 @@ def locate_simulator_wda_runner_app(
     strict_udid: bool = False,
 ) -> Optional[str]:
     """Locate prebuilt `WebDriverAgentRunner-Runner.app` in CoreSimulator or DerivedData."""
+    if serial:
+        try:
+            if pmd_utils.detect_form_factor(serial) == "real":
+                return None
+        except Exception:
+            pass
     env_override = (os.environ.get("PHONE_PILOT_WDA_RUNNER_APP") or "").strip()
     if env_override:
         cand_env = pathlib.Path(env_override).expanduser()
@@ -595,26 +610,48 @@ def locate_simulator_wda_runner_app(
     return None
 
 
+def _read_runner_bundle_id(runner_p: pathlib.Path) -> str:
+    """Read CFBundleIdentifier from Runner Info.plist (fallback to standard WDA identifier)."""
+    info_plist = runner_p / "Info.plist"
+    if info_plist.is_file():
+        try:
+            with info_plist.open("rb") as fh:
+                pl = plistlib.load(fh)
+            bid = str(pl.get("CFBundleIdentifier") or "").strip()
+            if bid:
+                return bid
+        except Exception:
+            pass
+    return "com.facebook.WebDriverAgentRunner.xctrunner"
+
+
 def build_wda_xctestrun(
     runner_app: str | pathlib.Path,
     *,
     port: int = 8100,
+    mjpeg_port: int = 9100,
+    is_real_device: bool = False,
     target_app_path: str = "",
     out_path: Optional[pathlib.Path] = None,
 ) -> pathlib.Path:
-    """Generate an Xcode 26+ compatible `.xctestrun` plist with quiet IPC logging defaults."""
+    """Generate an Xcode 26+ compatible `.xctestrun` plist for simulator or physical iPhone."""
     from phone_pilot.core import runtime_config
 
     runner_p = pathlib.Path(runner_app).expanduser().resolve()
     xctest_bundle = runner_p / "PlugIns" / "WebDriverAgentRunner.xctest"
-    ui_target_p = runner_p
+    host_bundle_id = _read_runner_bundle_id(runner_p)
+    platform_dir = "iPhoneOS.platform" if is_real_device else "iPhoneSimulator.platform"
+
+    ui_target_p: Optional[pathlib.Path] = None
     if target_app_path and str(target_app_path).strip():
         cand = pathlib.Path(str(target_app_path).strip()).expanduser()
         if cand.is_dir():
             ui_target_p = cand.resolve()
+    elif not is_real_device:
+        ui_target_p = runner_p
 
     dep_paths = [str(runner_p), str(xctest_bundle)]
-    if str(ui_target_p) not in dep_paths:
+    if ui_target_p is not None and str(ui_target_p) not in dep_paths:
         dep_paths.append(str(ui_target_p))
 
     dt_mode = "YES" if (os.environ.get("PHONE_PILOT_WDA_DEBUG_LOG") or "").strip() in ("1", "true", "yes") else "NO"
@@ -623,41 +660,50 @@ def build_wda_xctestrun(
         if out_path is not None
         else (runtime_config.get_wda_runtime_dir() / f"wda_port_{int(port)}.xctestrun")
     )
-    payload = {
-        "WebDriverAgentRunner": {
-            "BlueprintName": "WebDriverAgentRunner",
-            "BundleIdentifiersForCrashReportEmphasis": [
-                "com.facebook.WebDriverAgentLib",
-                "com.facebook.WebDriverAgentRunner",
-            ],
-            "DependentProductPaths": dep_paths,
-            "EnvironmentVariables": {
-                "OS_ACTIVITY_DT_MODE": dt_mode,
-                "SQLITE_ENABLE_THREAD_ASSERTIONS": "1",
-                "USE_PORT": str(int(port)),
-            },
-            "IsUITestBundle": True,
-            "IsXCTRunnerHostedTestBundle": True,
-            "ProductModuleName": "WebDriverAgentRunner",
-            "SystemAttachmentLifetime": "keepNever",
-            "UserAttachmentLifetime": "keepNever",
-            "TestBundlePath": "__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest",
-            "TestHostBundleIdentifier": "com.facebook.WebDriverAgentRunner.xctrunner",
-            "TestHostPath": str(runner_p),
-            "UITargetAppPath": str(ui_target_p),
-            "TestingEnvironmentVariables": {
-                "DYLD_FRAMEWORK_PATH": (
-                    "__TESTHOST__/Frameworks:"
-                    "__PLATFORMS__/iPhoneSimulator.platform/Developer/Library/Frameworks"
-                ),
-                "DYLD_LIBRARY_PATH": (
-                    "__TESTHOST__/Frameworks:"
-                    "__PLATFORMS__/iPhoneSimulator.platform/Developer/usr/lib"
-                ),
-                "USE_PORT": str(int(port)),
-            },
-        }
+    env_vars = {
+        "OS_ACTIVITY_DT_MODE": dt_mode,
+        "SQLITE_ENABLE_THREAD_ASSERTIONS": "1",
+        "USE_IP": "127.0.0.1",
+        "USE_PORT": str(int(port)),
+        "MJPEG_SERVER_PORT": str(int(mjpeg_port)),
     }
+    test_cfg: dict[str, Any] = {
+        "BlueprintName": "WebDriverAgentRunner",
+        "BundleIdentifiersForCrashReportEmphasis": [
+            "com.facebook.WebDriverAgentLib",
+            "com.facebook.WebDriverAgentRunner",
+            host_bundle_id,
+        ],
+        "DependentProductPaths": dep_paths,
+        "EnvironmentVariables": dict(env_vars),
+        "IsUITestBundle": True,
+        "IsXCTRunnerHostedTestBundle": True,
+        "ProductModuleName": "WebDriverAgentRunner",
+        "SystemAttachmentLifetime": "keepNever",
+        "UserAttachmentLifetime": "keepNever",
+        "TestBundlePath": "__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest",
+        "TestHostBundleIdentifier": host_bundle_id,
+        "TestHostPath": str(runner_p),
+        "TestingEnvironmentVariables": {
+            "DYLD_FRAMEWORK_PATH": (
+                f"__TESTHOST__/Frameworks:"
+                f"__PLATFORMS__/{platform_dir}/Developer/Library/Frameworks"
+            ),
+            "DYLD_LIBRARY_PATH": (
+                f"__TESTHOST__/Frameworks:"
+                f"__PLATFORMS__/{platform_dir}/Developer/usr/lib"
+            ),
+            "USE_IP": "127.0.0.1",
+            "USE_PORT": str(int(port)),
+            "MJPEG_SERVER_PORT": str(int(mjpeg_port)),
+        },
+    }
+    if ui_target_p is not None:
+        test_cfg["UITargetAppPath"] = str(ui_target_p)
+    else:
+        test_cfg["UseUITargetAppProvidedByTests"] = True
+
+    payload = {"WebDriverAgentRunner": test_cfg}
     dest.parent.mkdir(parents=True, exist_ok=True)
     with dest.open("wb") as fh:
         plistlib.dump(payload, fh)
@@ -1005,15 +1051,370 @@ def _try_launch_simulator_wda(serial: str) -> bool:
     return False
 
 
+def discover_real_device_wda_signing(serial: str) -> dict[str, str]:
+    """Dynamically discover installed WDA Runner bundle ID & matching Apple Team ID for ``serial``."""
+    env_team = (os.environ.get("PHONE_PILOT_WDA_TEAM_ID") or "").strip()
+    env_bid = (os.environ.get("PHONE_PILOT_WDA_BUNDLE_ID") or "").strip()
+    installed_xctrunner = ""
+
+    if serial and not env_bid:
+        try:
+            proc = pmd_runner.run(
+                [*pmd_utils.devicectl_prefix(), "device", "info", "apps", "--device", serial],
+                timeout_s=8.0,
+            )
+            for line in (proc.stdout or "").splitlines():
+                if "WebDriverAgentRunner" in line or "WDARunner" in line:
+                    m = re.search(r"\b([A-Za-z0-9_.\-]+\.xctrunner)\b", line)
+                    if m:
+                        installed_xctrunner = m.group(1)
+                        break
+        except Exception:
+            pass
+
+    if env_bid:
+        installed_xctrunner = env_bid if env_bid.endswith(".xctrunner") else f"{env_bid}.xctrunner"
+
+    team_id = env_team
+    if not team_id:
+        profile_dirs = (
+            "~/Library/MobileDevice/Provisioning Profiles",
+            "~/Library/Developer/Xcode/UserData/Provisioning Profiles",
+        )
+        best_team = ""
+        fallback_team = ""
+        for pdir in profile_dirs:
+            for prof in glob.glob(os.path.expanduser(pdir) + "/*.mobileprovision*"):
+                try:
+                    cms = subprocess.run(
+                        ["security", "cms", "-D", "-i", prof],
+                        capture_output=True,
+                        timeout=2.5,
+                        check=False,
+                        stdin=subprocess.DEVNULL,
+                    )
+                    if cms.returncode != 0 or not cms.stdout:
+                        continue
+                    pl = plistlib.loads(cms.stdout)
+                    teams = pl.get("TeamIdentifier") or []
+                    t_cand = str(teams[0]).strip() if teams else ""
+                    if not t_cand:
+                        continue
+                    devs = [str(d).lower() for d in (pl.get("ProvisionedDevices") or [])]
+                    app_id = str((pl.get("Entitlements") or {}).get("application-identifier") or "")
+                    has_dev = (not serial) or (serial.strip().lower() in devs)
+                    if has_dev and installed_xctrunner and app_id.endswith(installed_xctrunner):
+                        best_team = t_cand
+                        break
+                    if has_dev and ("WDARunner" in app_id or "WebDriverAgent" in app_id):
+                        fallback_team = fallback_team or t_cand
+                        if not installed_xctrunner and "." in app_id:
+                            cand_bid = app_id.split(".", 1)[1]
+                            if cand_bid.endswith(".xctrunner"):
+                                installed_xctrunner = cand_bid
+                except Exception:
+                    continue
+            if best_team:
+                break
+        team_id = best_team or fallback_team
+
+    base_bid = (
+        installed_xctrunner[: -len(".xctrunner")]
+        if installed_xctrunner.endswith(".xctrunner")
+        else installed_xctrunner
+    )
+    return {
+        "team_id": team_id,
+        "xctrunner_bundle_id": installed_xctrunner,
+        "product_bundle_id": base_bid,
+    }
+
+
+def locate_wda_xcodeproj() -> Optional[str]:
+    """Locate a local WebDriverAgent.xcodeproj checkout if available on host."""
+    cands = [
+        (os.environ.get("PHONE_PILOT_WDA_PROJECT") or "").strip(),
+        "~/Work/WebDriverAgent/WebDriverAgent.xcodeproj",
+        "~/WebDriverAgent/WebDriverAgent.xcodeproj",
+        "~/.cache/phone_pilot/WebDriverAgent/WebDriverAgent.xcodeproj",
+    ]
+    for raw in cands:
+        if not raw:
+            continue
+        p = pathlib.Path(raw).expanduser()
+        if p.is_dir() and (p / "project.pbxproj").is_file():
+            return str(p.resolve())
+    return None
+
+
+def locate_real_device_wda_runner_app(serial: str, *, expected_xctrunner_id: str = "") -> Optional[str]:
+    """Locate a prebuilt `-iphoneos/WebDriverAgentRunner-Runner.app` matching ``expected_xctrunner_id``."""
+    from phone_pilot.core import runtime_config
+    from phone_pilot.core.device_lease import _sanitize_serial
+
+    env_override = (os.environ.get("PHONE_PILOT_REAL_WDA_RUNNER_APP") or "").strip()
+    if env_override:
+        cand_env = pathlib.Path(env_override).expanduser()
+        if (cand_env / "PlugIns" / "WebDriverAgentRunner.xctest").is_dir():
+            return str(cand_env.resolve())
+
+    dd_base = runtime_config.get_wda_derived_data_dir()
+    patterns = []
+    if serial:
+        patterns.append(str(dd_base / f"real_{_sanitize_serial(serial)}" / "Build" / "Products" / "*-iphoneos" / "WebDriverAgentRunner-Runner.app"))
+    patterns.extend(
+        [
+            str(dd_base / "real_*" / "Build" / "Products" / "*-iphoneos" / "WebDriverAgentRunner-Runner.app"),
+            os.path.expanduser("~/Library/Developer/Xcode/DerivedData/*/Build/Products/*-iphoneos/WebDriverAgentRunner-Runner.app"),
+        ]
+    )
+    for pat in patterns:
+        matches = glob.glob(pat)
+        matches.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0.0, reverse=True)
+        for cand in matches:
+            cand_p = pathlib.Path(cand)
+            if not (cand_p / "PlugIns" / "WebDriverAgentRunner.xctest").is_dir():
+                continue
+            if expected_xctrunner_id and _read_runner_bundle_id(cand_p) != expected_xctrunner_id:
+                continue
+            return str(cand_p.resolve())
+    return None
+
+
+def ensure_real_device_wda_running(
+    serial: str,
+    *,
+    device_wda_port: int = 8100,
+    device_mjpeg_port: int = 9100,
+    timeout_s: float = 40.0,
+    build_if_missing: bool = True,
+) -> dict[str, Any]:
+    """Ensure USB port forwarding and signed `iphoneos` WDA Runner are live on physical iPhone ``serial``."""
+    from phone_pilot.core import process_guard, runtime_config
+    from phone_pilot.core.device_lease import _DEFAULT_LOCK_DIR, _sanitize_serial
+
+    if not serial:
+        return {"ok": False, "error": "serial_required"}
+
+    fwd = ensure_real_device_wda_forward(
+        serial,
+        device_wda_port=device_wda_port,
+        device_mjpeg_port=device_mjpeg_port,
+    )
+    if not fwd.get("ok"):
+        return fwd
+
+    wda_url = str(fwd["wda_url"])
+    mjpeg_url = str(fwd["mjpeg_url"])
+    ok_init, det_init = is_wda_xctest_healthy(wda_url, timeout_s=2.0)
+    if ok_init:
+        touch_wda_heartbeat(serial)
+        clear_wda_runner_cache(serial)
+        reset_wda(serial)
+        return {
+            "ok": True,
+            "already_running": True,
+            "serial": serial,
+            "wda_url": wda_url,
+            "mjpeg_url": mjpeg_url,
+            "detail": det_init,
+        }
+
+    signing = discover_real_device_wda_signing(serial)
+    exp_xct_id = signing.get("xctrunner_bundle_id") or ""
+    runner_app = locate_real_device_wda_runner_app(serial, expected_xctrunner_id=exp_xct_id)
+    xcodebuild_bin, xb_env = _resolve_xcodebuild_toolchain()
+    derived_data_dir = runtime_config.get_wda_derived_data_dir() / f"real_{_sanitize_serial(serial)}"
+    derived_data_dir.mkdir(parents=True, exist_ok=True)
+
+    if not runner_app and build_if_missing:
+        proj = locate_wda_xcodeproj()
+        team_id = signing.get("team_id") or ""
+        prod_bid = signing.get("product_bundle_id") or "com.facebook.WebDriverAgentRunner"
+        if proj and team_id:
+            build_cmd = [
+                xcodebuild_bin,
+                "build-for-testing",
+                "-project",
+                proj,
+                "-scheme",
+                "WebDriverAgentRunner",
+                "-destination",
+                f"id={serial}",
+                "-derivedDataPath",
+                str(derived_data_dir),
+                "-allowProvisioningUpdates",
+                "CODE_SIGN_STYLE=Automatic",
+                f"DEVELOPMENT_TEAM={team_id}",
+                f"PRODUCT_BUNDLE_IDENTIFIER={prod_bid}",
+                "PROVISIONING_PROFILE_SPECIFIER=",
+                "PROVISIONING_PROFILE=",
+                "CODE_SIGN_ENTITLEMENTS=",
+                "IPHONEOS_DEPLOYMENT_TARGET=15.0",
+                "-quiet",
+            ]
+            merged_env = dict(os.environ)
+            merged_env.update(xb_env)
+            b_proc = subprocess.run(
+                build_cmd,
+                env=merged_env,
+                capture_output=True,
+                text=True,
+                timeout=180.0,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            if b_proc.returncode == 0:
+                runner_app = locate_real_device_wda_runner_app(serial, expected_xctrunner_id=exp_xct_id)
+            else:
+                return {
+                    "ok": False,
+                    "error": "real_wda_build_failed",
+                    "serial": serial,
+                    "detail": (b_proc.stderr or b_proc.stdout or "")[-400:],
+                }
+
+    if not runner_app:
+        return {
+            "ok": False,
+            "error": "real_wda_runner_not_found",
+            "serial": serial,
+            "signing": signing,
+        }
+
+    runtime_dir = runtime_config.get_wda_runtime_dir()
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    local_port = urlparse(wda_url).port or 8200
+    tag = _safe_wda_tag(serial, local_port)
+    xctestrun_path = runtime_dir / f"{tag}.xctestrun"
+    log_path = runtime_dir / f"{tag}.log"
+    meta_path = runtime_dir / f"{tag}.meta.json"
+    heartbeat_path = runtime_dir / f"{tag}.heartbeat"
+    sup_cfg_path = runtime_dir / f"{tag}.supervisor.json"
+
+    build_wda_xctestrun(
+        runner_app,
+        port=device_wda_port,
+        mjpeg_port=device_mjpeg_port,
+        is_real_device=True,
+        out_path=xctestrun_path,
+    )
+
+    cmd = [
+        xcodebuild_bin,
+        "test-without-building",
+        "-xctestrun",
+        str(xctestrun_path),
+        "-destination",
+        f"id={serial}",
+        "-derivedDataPath",
+        str(derived_data_dir),
+        "-allowProvisioningUpdates",
+        "-quiet",
+    ]
+    lease_meta_file = pathlib.Path(_DEFAULT_LOCK_DIR) / f"{_sanitize_serial(serial)}.json"
+    sup_payload = {
+        "mode": "wda-supervisor",
+        "serial": serial,
+        "port": local_port,
+        "cmd": cmd,
+        "env": xb_env,
+        "derived_data_dir": str(derived_data_dir),
+        "log_path": str(log_path),
+        "meta_path": str(meta_path),
+        "heartbeat_path": str(heartbeat_path),
+        "lease_meta_path": str(lease_meta_file),
+        "simctl_prefix": [],
+        "idle_ttl_s": runtime_config.get_wda_idle_ttl_s(None),
+        "max_age_s": runtime_config.get_wda_max_age_s(None),
+        "log_max_bytes": runtime_config.get_wda_log_max_bytes(None),
+    }
+    sup_cfg_path.write_text(json.dumps(sup_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    popen_kw: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "posix":
+        popen_kw["start_new_session"] = True
+
+    sup_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-S",
+            str(pathlib.Path(process_guard.__file__).resolve()),
+            "--config-file",
+            str(sup_cfg_path),
+        ],
+        **popen_kw,
+    )
+
+    deadline = time.monotonic() + max(2.0, float(timeout_s))
+    while time.monotonic() < deadline:
+        if sup_proc.poll() is not None:
+            break
+        ok_now, det_now = is_wda_xctest_healthy(wda_url, timeout_s=2.0)
+        if ok_now:
+            touch_wda_heartbeat(serial, port=local_port)
+            clear_wda_runner_cache(serial)
+            reset_wda(serial)
+            return {
+                "ok": True,
+                "bootstrapped": True,
+                "serial": serial,
+                "wda_url": wda_url,
+                "mjpeg_url": mjpeg_url,
+                "supervisor_pid": sup_proc.pid,
+                "log_path": str(log_path),
+                "detail": det_now,
+            }
+        time.sleep(0.5)
+
+    return {
+        "ok": False,
+        "error": "real_wda_start_timeout",
+        "serial": serial,
+        "wda_url": wda_url,
+        "log_path": str(log_path),
+    }
+
+
+def _try_bootstrap_real_device_wda(serial: str) -> bool:
+    """Best-effort port-forward + signed WDA Runner bootstrap for physical iPhones."""
+    if not serial:
+        return False
+    now = time.monotonic()
+    if _wda_runner_absent_until.get(serial, 0.0) > now:
+        return False
+    try:
+        res = ensure_real_device_wda_running(serial, timeout_s=38.0, build_if_missing=True)
+        if res.get("ok"):
+            _wda_runner_absent_until.pop(serial, None)
+            return True
+        if res.get("error") in ("real_wda_runner_not_found", "forwarder_unavailable"):
+            _wda_runner_absent_until[serial] = time.monotonic() + _WDA_RUNNER_ABSENT_TTL_S
+    except Exception as exc:
+        logger.debug("Auto-bootstrap real-device WDA failed for [%s]: %s", serial, exc)
+    return False
+
+
 def _connect_client(serial: str):
     """
     Build a live WDA client for a serial. Override-seam for tests.
 
-    Connects to the loopback-forwarded WDA HTTP server (ADR-9).
+    Uses ``facebook-wda`` when installed, falling back seamlessly to the built-in
+    zero-dependency ``StdlibWdaClient`` inside minimal virtualenvs.
     """
-    _ensure_wda_class()
+    try:
+        _ensure_wda_class()
+        cls = _WdaClient
+    except ImportError:
+        from phone_pilot.ios.wda_http_client import StdlibWdaClient
+
+        cls = StdlibWdaClient
     base_url = wda_base_url(serial)
-    client = _WdaClient(base_url)  # type: ignore[misc]
+    client = cls(base_url)  # type: ignore[misc]
     _verify_client_serial(client, serial, base_url=base_url)
     return client
 
@@ -1179,6 +1580,8 @@ def with_reconnect(serial: str, fn):
 
     if tunnel.get("form_factor") == "simulator":
         _try_launch_simulator_wda(serial)
+    elif tunnel.get("form_factor") == "real":
+        _try_bootstrap_real_device_wda(serial)
 
     # Tunnel is up → rebuild session and retry exactly once.
     try:

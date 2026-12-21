@@ -52,6 +52,13 @@ async def phone_detect_icons(
             except Exception:
                 existing = []
         png_bytes = drv.screen.screenshot()
+        if not png_bytes or len(png_bytes) < 64:
+            return {
+                "ok": False,
+                "error": "screenshot_unavailable",
+                "device_serial": serial,
+                "platform": plat_str,
+            }
         icons = detect_pure_graphic_icons(
             bytes(png_bytes),
             existing_elements=existing,

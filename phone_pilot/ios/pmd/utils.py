@@ -122,6 +122,45 @@ def xcrun_executable() -> str:
 
 
 _SIMCTL_CACHED: Optional[list[str]] = None
+_DEVICECTL_CACHED: Optional[list[str]] = None
+
+
+def devicectl_prefix() -> list[str]:
+    """Return command prefix to invoke Apple CoreDevice ``devicectl`` (no root needed on iOS 17+)."""
+    global _DEVICECTL_CACHED
+    if _DEVICECTL_CACHED:
+        return list(_DEVICECTL_CACHED)
+
+    dev_dir = (os.environ.get("DEVELOPER_DIR") or "").strip()
+    candidates = []
+    if dev_dir:
+        candidates.append(os.path.join(dev_dir, "usr", "bin", "devicectl"))
+    candidates.append("/Applications/Xcode.app/Contents/Developer/usr/bin/devicectl")
+    for c in candidates:
+        if c and os.access(c, os.X_OK):
+            _DEVICECTL_CACHED = [c]
+            return list(_DEVICECTL_CACHED)
+
+    _DEVICECTL_CACHED = [xcrun_executable(), "devicectl"]
+    return list(_DEVICECTL_CACHED)
+
+
+def probe_devicectl_connected(serial: str) -> bool:
+    """Return True if ``serial`` is connected via Apple CoreDevice (``devicectl list devices``)."""
+    if not serial:
+        return False
+    try:
+        proc = runner.run([*devicectl_prefix(), "list", "devices"], timeout_s=6.0)
+    except Exception:
+        return False
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return False
+    s_low = serial.strip().lower()
+    for line in (proc.stdout or "").splitlines():
+        l_low = line.lower()
+        if s_low in l_low and ("connected" in l_low or "available" in l_low) and "unavailable" not in l_low:
+            return True
+    return False
 
 
 def simctl_prefix() -> list[str]:
@@ -313,6 +352,8 @@ def probe_tunnel(serial: str) -> dict:
     try:
         exe = pmd_executable()
     except RuntimeError:
+        if probe_devicectl_connected(serial):
+            return {"ok": True, "form_factor": "real", "engine": "devicectl"}
         return _tunnel_unavailable()
 
     try:
@@ -323,7 +364,9 @@ def probe_tunnel(serial: str) -> dict:
         return _tunnel_unavailable()
 
     if proc.returncode == 0 and (proc.stdout or "").strip():
-        return {"ok": True, "form_factor": "real"}
+        return {"ok": True, "form_factor": "real", "engine": "pymobiledevice3"}
+    if probe_devicectl_connected(serial):
+        return {"ok": True, "form_factor": "real", "engine": "devicectl"}
     return _tunnel_unavailable()
 
 
