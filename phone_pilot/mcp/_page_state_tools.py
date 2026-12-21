@@ -556,6 +556,26 @@ def _collect_page_elements(
             if c_pre:
                 text_bearing_nodes.append((c_pre, lbl_pre))
 
+    # Best-effort screen viewport for pruning scrolled-offscreen WDA nodes (e.g. y = -854)
+    vp_w, vp_h = 0, 0
+    if not include_invisible:
+        try:
+            scr_obj = getattr(driver, "screen", None)
+            sz_fn = getattr(scr_obj, "get_screen_size", None)
+            if callable(sz_fn):
+                raw_sz = sz_fn()
+                if (
+                    isinstance(raw_sz, (tuple, list))
+                    and len(raw_sz) == 2
+                    and type(raw_sz[0]) is int
+                    and type(raw_sz[1]) is int
+                    and raw_sz[0] > 0
+                    and raw_sz[1] > 0
+                ):
+                    vp_w, vp_h = raw_sz[0], raw_sz[1]
+        except Exception:
+            vp_w, vp_h = 0, 0
+
     # Build interactive elements list (with exact duplicate pruning for iOS/WDA wrapper trees)
     elements: list[dict] = []
     scrollable_areas: list[dict] = []
@@ -610,6 +630,11 @@ def _collect_page_elements(
 
         if not bounds_resolved:
             bounds = node.bounds_tuple()
+        if not include_invisible and bounds is not None:
+            if bounds[2] <= 0 or bounds[3] <= 0:
+                continue
+            if vp_w > 0 and vp_h > 0 and (bounds[0] >= vp_w or bounds[1] >= vp_h):
+                continue
         cx_pre = getattr(node, "_center_x", 0)
         cy_pre = getattr(node, "_center_y", 0)
         if type(cx_pre) is int and type(cy_pre) is int and cx_pre and cy_pre:
@@ -871,23 +896,81 @@ async def phone_get_page_state(
         ui_not_idle = bool(fallback_meta.get("ui_not_idle", False))
         ui_source = str(fallback_meta.get("ui_source") or "uia")
 
-        # Optional 0-LLM pure-graphic icon enrichment on Canvas/WebView or explicit include_icons=True
-        if include_icons and not ui_not_idle:
+        # Auto hybrid vision enrichment (single-pass 1.0x OCR + 0-LLM icon detect) when UIA exposes
+        # only a sparse outer shell on hybrid/WebView/Canvas pages (e.g. Facemoji AI Chat = 6 outer nodes),
+        # or when include_icons=True is explicitly requested.
+        non_scroll_cnt = sum(1 for e in elements if not e.get("scrollable"))
+        has_webview_node = any(e.get("type") == "webview" for e in elements)
+        need_sparse_hybrid = (
+            not ui_not_idle
+            and awake
+            and not keyguard_locked
+            and width >= 300
+            and height >= 500
+            and (
+                (0 < non_scroll_cnt <= 10)
+                or (has_webview_node and non_scroll_cnt <= 14)
+            )
+        )
+
+        if (include_icons or need_sparse_hybrid) and not ui_not_idle:
             try:
                 from phone_pilot.extensions.vision.icon_detect import detect_pure_graphic_icons
 
                 raw_for_icons = fallback_meta.get("png_bytes")
                 if raw_for_icons is None:
                     shot_i = driver.screen.screenshot()
-                    if isinstance(shot_i, (bytes, bytearray)):
+                    if isinstance(shot_i, (bytes, bytearray)) and len(shot_i) > 64:
                         raw_for_icons = bytes(shot_i)
                         fallback_meta["png_bytes"] = raw_for_icons
                 if raw_for_icons:
+                    added_hybrid = False
+                    if need_sparse_hybrid:
+                        ocr_hyb_elems, ocr_hyb_texts = _ocr_fallback_elements_and_texts(raw_for_icons)
+                        existing_centers = [
+                            (int(e["center"][0]), int(e["center"][1]))
+                            for e in elements
+                            if isinstance(e.get("center"), (list, tuple)) and len(e["center"]) == 2
+                        ]
+                        existing_labels_low = {
+                            str(e.get("label") or "").strip().lower()
+                            for e in elements
+                            if str(e.get("label") or "").strip()
+                        }
+                        for oe in ocr_hyb_elems:
+                            oc = oe.get("center") or [0, 0]
+                            ocx, ocy = int(oc[0]), int(oc[1])
+                            olbl = str(oe.get("label") or "").strip()
+                            if not olbl or olbl.lower() in existing_labels_low:
+                                continue
+                            # Skip status-bar clock/battery band at very top
+                            if ocy < int(height * 0.055):
+                                continue
+                            if any(
+                                abs(ocx - ecx) <= 36 and abs(ocy - ecy) <= 28
+                                for ecx, ecy in existing_centers
+                            ):
+                                continue
+                            oe["ui_source"] = "ocr_hybrid"
+                            elements.append(oe)
+                            existing_centers.append((ocx, ocy))
+                            existing_labels_low.add(olbl.lower())
+                            if olbl not in all_texts:
+                                all_texts.append(olbl)
+                            added_hybrid = True
+                        for ot in ocr_hyb_texts:
+                            if ot and ot not in all_texts:
+                                all_texts.append(ot)
+
                     extra_icons = detect_pure_graphic_icons(
                         raw_for_icons, existing_elements=elements, max_icons=10
                     )
                     if extra_icons:
                         elements.extend(extra_icons)
+                        added_hybrid = True
+                    if added_hybrid:
+                        if need_sparse_hybrid and ui_source == "uia":
+                            ui_source = "uia+vision_hybrid"
                         elements.sort(key=lambda e: (e["center"][1], e["center"][0]))
                         for idx_i, el_i in enumerate(elements):
                             el_i["index"] = idx_i
@@ -950,6 +1033,10 @@ async def phone_get_page_state(
             for t in (all_texts or [])
         )
 
+        from phone_pilot.ios.ui.automator import detect_ios_paywall_overlay
+
+        is_vip_paywall = detect_ios_paywall_overlay(all_texts or [])
+
         diag_notes: list[str] = []
         if not awake:
             diag_notes.append("Display is asleep (awake=False); call phone_unlock before UI actions.")
@@ -959,6 +1046,8 @@ async def phone_get_page_state(
             diag_notes.append("Screenshot is solid black (likely FLAG_SECURE protected window or display off).")
         if is_ad_interstitial:
             diag_notes.append("Full-screen ad interstitial active (is_ad_interstitial=True); call phone_dismiss_popup or phone_go_back.")
+        if is_vip_paywall:
+            diag_notes.append("Commercial VIP/subscription paywall active (is_vip_paywall=True); dismiss corner close icon without tapping subscribe/trial.")
         if ui_not_idle:
             diag_notes.append("UIAutomator reported ui_not_idle on dynamic UI; degraded automatically to screenshot OCR fast-path.")
 
@@ -987,6 +1076,7 @@ async def phone_get_page_state(
             "keyguard_locked": keyguard_locked,
             "is_black_frame": is_black_frame,
             "is_ad_interstitial": is_ad_interstitial,
+            "is_vip_paywall": is_vip_paywall,
             "ui_source": ui_source,
             "working_notes": working_notes,
             "activity": activity_info,

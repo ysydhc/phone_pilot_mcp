@@ -316,6 +316,23 @@ def ensure_real_device_wda_forward(
 
     stop_wda_forward(serial)
 
+    det_wda = wda_port or allocate_wda_port(serial, base_port=8200, span=100, check_free=False)
+    det_mjpeg = mjpeg_port or (det_wda + 1000)
+    if not _is_loopback_port_free(det_wda) and not _is_loopback_port_free(det_mjpeg):
+        det_url = f"http://127.0.0.1:{det_wda}"
+        ok_live, _ = is_wda_xctest_healthy(det_url, timeout_s=1.2)
+        if ok_live:
+            det_m_url = f"http://127.0.0.1:{det_mjpeg}"
+            set_wda_url(serial, det_url)
+            set_wda_mjpeg_url(serial, det_m_url)
+            return {
+                "ok": True,
+                "reused": True,
+                "external_forward": True,
+                "wda_url": det_url,
+                "mjpeg_url": det_m_url,
+            }
+
     local_wda = wda_port or allocate_wda_port(serial, base_port=8200, span=100)
     local_mjpeg = mjpeg_port or (local_wda + 1000)
 
@@ -360,6 +377,7 @@ def ensure_real_device_wda_forward(
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    start_new_session=(os.name == "posix"),
                 )
             )
     except Exception as exc:
@@ -531,7 +549,7 @@ def touch_wda_heartbeat(serial: str, *, port: Optional[int] = None) -> None:
 
 
 def is_wda_xctest_healthy(base_url: str, *, timeout_s: float = 2.5) -> tuple[bool, str]:
-    """Probe both `/status` and `/source?format=json` to reject unattached Xcode 26 zombie WDA."""
+    """Probe `/status` + fast `/wda/activeAppInfo` (fallback `/source`) to reject zombie WDA without stalling on huge UI trees."""
     base = base_url.rstrip("/")
     try:
         req_st = urllib.request.Request(f"{base}/status", method="GET")
@@ -540,6 +558,20 @@ def is_wda_xctest_healthy(base_url: str, *, timeout_s: float = 2.5) -> tuple[boo
                 return False, f"status_http_{resp.status}"
     except Exception as exc:
         return False, f"unreachable:{exc}"
+
+    try:
+        req_app = urllib.request.Request(f"{base}/wda/activeAppInfo", method="GET")
+        with urllib.request.urlopen(req_app, timeout=min(2.5, timeout_s)) as resp_app:
+            if resp_app.status == 200:
+                raw_app = resp_app.read()
+                if raw_app:
+                    pl_app = json.loads(raw_app.decode("utf-8", errors="replace"))
+                    val_app = pl_app.get("value") if isinstance(pl_app, dict) else None
+                    if isinstance(val_app, dict) and "error" not in val_app and "traceback" not in val_app:
+                        if val_app.get("bundleId") or val_app.get("bundleID") or val_app.get("pid"):
+                            return True, "healthy"
+    except Exception:
+        pass
 
     try:
         req_src = urllib.request.Request(f"{base}/source?format=json", method="GET")
@@ -1147,6 +1179,31 @@ def locate_wda_xcodeproj() -> Optional[str]:
     return None
 
 
+def _is_runner_profile_expired(runner_app: Optional[str]) -> bool:
+    """Return True if ``<runner_app>/embedded.mobileprovision`` is missing or past ``ExpirationDate``."""
+    if not runner_app:
+        return True
+    mp = pathlib.Path(runner_app) / "embedded.mobileprovision"
+    if not mp.is_file():
+        return False
+    try:
+        import datetime as _dt
+
+        raw = mp.read_bytes()
+        s_idx = raw.find(b"<?xml")
+        e_idx = raw.find(b"</plist>")
+        if s_idx >= 0 and e_idx > s_idx:
+            pl = plistlib.loads(raw[s_idx : e_idx + 8])
+            exp = pl.get("ExpirationDate")
+            if isinstance(exp, _dt.datetime):
+                now_utc = _dt.datetime.now(_dt.timezone.utc)
+                exp_utc = exp if exp.tzinfo is not None else exp.replace(tzinfo=_dt.timezone.utc)
+                return exp_utc <= now_utc
+    except Exception:
+        pass
+    return False
+
+
 def locate_real_device_wda_runner_app(serial: str, *, expected_xctrunner_id: str = "") -> Optional[str]:
     """Locate a prebuilt `-iphoneos/WebDriverAgentRunner-Runner.app` matching ``expected_xctrunner_id``."""
     from phone_pilot.core import runtime_config
@@ -1227,7 +1284,7 @@ def ensure_real_device_wda_running(
     derived_data_dir = runtime_config.get_wda_derived_data_dir() / f"real_{_sanitize_serial(serial)}"
     derived_data_dir.mkdir(parents=True, exist_ok=True)
 
-    if not runner_app and build_if_missing:
+    if (not runner_app or _is_runner_profile_expired(runner_app)) and build_if_missing:
         proj = locate_wda_xcodeproj()
         team_id = signing.get("team_id") or ""
         prod_bid = signing.get("product_bundle_id") or "com.facebook.WebDriverAgentRunner"

@@ -87,18 +87,139 @@ def _bounds_str(rect: dict) -> str:
     return f"[{x},{y}][{x + w},{y + h}]"
 
 
-def parse_wda_source(source: Union[str, dict], scale: float = 1.0) -> list[dict]:
+_SCROLLABLE_IOS_TYPES = frozenset(
+    {"ScrollView", "Table", "CollectionView", "WebView", "Outline"}
+)
+_PAYWALL_ANCHOR_TOKENS = (
+    "restore",
+    "restore purchase",
+    "auto-renew",
+    "cancel anytime",
+    "terms of use",
+    "恢复购买",
+    "自动续费",
+    "随时取消",
+    "復元",
+)
+_PAYWALL_OFFER_TOKENS = (
+    "vip",
+    "pro",
+    "premium",
+    "subscribe",
+    "free trial",
+    "start trial",
+    "unlock",
+    "/week",
+    "/month",
+    "/year",
+    "会员",
+    "订阅",
+    "免费试用",
+)
+
+
+def _subtree_info(node: dict) -> tuple[bool, bool, bool]:
+    """Return ``(has_scrollable, has_modal_or_paywall, has_restore)`` for ``node`` subtree."""
+    has_scroll = False
+    has_modal = False
+    has_restore = False
+    has_offer = False
+
+    def _scan(cur: dict) -> None:
+        nonlocal has_scroll, has_modal, has_restore, has_offer
+        if not isinstance(cur, dict):
+            return
+        st = _strip_xcui_prefix(str(cur.get("type") or ""))
+        if st in _SCROLLABLE_IOS_TYPES:
+            has_scroll = True
+        if st in ("Alert", "Sheet"):
+            has_modal = True
+        blob = f"{cur.get('label') or ''} {cur.get('name') or ''} {cur.get('value') or ''}".lower()
+        if blob.strip():
+            if any(k in blob for k in _PAYWALL_ANCHOR_TOKENS):
+                has_restore = True
+            if any(k in blob for k in _PAYWALL_OFFER_TOKENS):
+                has_offer = True
+        for ch in cur.get("children", []) or []:
+            _scan(ch)
+
+    _scan(node)
+    return has_scroll, (has_modal or (has_restore and has_offer)), has_restore
+
+
+def _is_fullscreen_node(node: dict, root_w: float, root_h: float) -> bool:
+    if root_w <= 0 or root_h <= 0 or not isinstance(node, dict):
+        return False
+    r = node.get("rect", {}) or {}
+    w = float(r.get("width", 0) or 0)
+    h = float(r.get("height", 0) or 0)
+    return w >= root_w * 0.80 and h >= root_h * 0.75
+
+
+def detect_ios_paywall_overlay(nodes_or_Texts: Union[list, tuple]) -> bool:
+    """Return True when UI texts/nodes exhibit commercial iOS VIP/Subscription paywall markers."""
+    joined_parts: list[str] = []
+    for item in nodes_or_Texts or []:
+        if isinstance(item, str):
+            joined_parts.append(item.lower())
+        elif isinstance(item, dict):
+            joined_parts.append(
+                f"{item.get('label') or ''} {item.get('text') or ''} {item.get('name') or ''}".lower()
+            )
+        else:
+            joined_parts.append(
+                f"{getattr(item, 'text', '') or ''} {getattr(item, 'content_desc', '') or ''} {getattr(item, 'resource_id', '') or ''}".lower()
+            )
+    blob = " | ".join(joined_parts)
+    return any(a in blob for a in _PAYWALL_ANCHOR_TOKENS) and any(
+        o in blob for o in _PAYWALL_OFFER_TOKENS
+    )
+
+
+def parse_wda_source(
+    source: Union[str, dict],
+    scale: float = 1.0,
+    *,
+    prune_occluded_modals: bool = False,
+) -> list[dict]:
     """
     Flatten a WDA source tree into a list of element dicts.
 
-    Each dict carries the raw WDA fields plus top-level center_x / center_y
-    and a bounds string (cross-platform contract). When scale != 1.0, rect and
-    coordinates are converted from WDA points to physical pixels.
+    Each dict carries the raw WDA fields plus top-level center_x / center_y,
+    scrollable, isVisible, and a bounds string (cross-platform contract).
+    When ``prune_occluded_modals=True``, full-screen modal/VIP-paywall sibling
+    subtrees automatically suppress occluded earlier background scroll feeds.
     """
     root = _as_dict(source)
     if not root:
         return []
+    root_rect = root.get("rect", {}) or {}
+    root_w = float(root_rect.get("width", 0) or 0)
+    root_h = float(root_rect.get("height", 0) or 0)
     out: list[dict] = []
+
+    def _filtered_children(parent: dict) -> list[dict]:
+        children = [c for c in (parent.get("children", []) or []) if isinstance(c, dict)]
+        if not prune_occluded_modals or len(children) < 2 or root_w <= 0 or root_h <= 0:
+            return children
+        overlay_idx = -1
+        for idx in range(len(children) - 1, 0, -1):
+            ch = children[idx]
+            if _is_fullscreen_node(ch, root_w, root_h):
+                _, is_modal_like, _ = _subtree_info(ch)
+                if is_modal_like:
+                    overlay_idx = idx
+                    break
+        if overlay_idx <= 0:
+            return children
+        kept: list[dict] = []
+        for idx, ch in enumerate(children):
+            if idx < overlay_idx:
+                has_scroll, _, _ = _subtree_info(ch)
+                if has_scroll or _is_fullscreen_node(ch, root_w, root_h):
+                    continue
+            kept.append(ch)
+        return kept
 
     def _walk(node: dict) -> None:
         if not isinstance(node, dict):
@@ -107,6 +228,7 @@ def parse_wda_source(source: Union[str, dict], scale: float = 1.0) -> list[dict]
         rect = _scale_rect(raw_rect, scale) if scale != 1.0 else raw_rect
         cx, cy = _rect_center(rect)
         node_type = node.get("type", "") or ""
+        short_type = _strip_xcui_prefix(node_type)
         is_clickable = bool(
             "button" in node_type.lower()
             or "cell" in node_type.lower()
@@ -114,26 +236,37 @@ def parse_wda_source(source: Union[str, dict], scale: float = 1.0) -> list[dict]
             or "switch" in node_type.lower()
             or "key" in node_type.lower()
         )
+        has_pos_size = not raw_rect or (
+            int(raw_rect.get("width", 0) or 0) > 0 and int(raw_rect.get("height", 0) or 0) > 0
+        )
+        is_scrollable = bool(
+            node.get("scrollable", False)
+            or (short_type in _SCROLLABLE_IOS_TYPES and has_pos_size)
+        )
+        raw_vis = node.get("isVisible")
+        is_vis = not (raw_vis is False or str(raw_vis).strip().lower() in ("false", "0"))
         elem = {
             "type": node_type,
             "name": node.get("name") or "",
             "label": node.get("label") or "",
             "value": node.get("value") or "",
             "isEnabled": bool(node.get("isEnabled", True)),
+            "isVisible": is_vis,
             "clickable": is_clickable,
+            "scrollable": is_scrollable,
             "rect": rect,
             "bounds": _bounds_str(rect),
             "center_x": cx,
             "center_y": cy,
         }
         out.append(elem)
-        for child in node.get("children", []) or []:
+        for child in _filtered_children(node):
             _walk(child)
 
     # Skip the synthetic Application root from the flattened element list,
     # but still descend into its children.
     if _strip_xcui_prefix(root.get("type", "") or "") == "Application":
-        for child in root.get("children", []) or []:
+        for child in _filtered_children(root):
             _walk(child)
     else:
         _walk(root)
@@ -151,16 +284,25 @@ def wda_node_to_universal(elem: dict) -> UINode:
         bounds=elem.get("bounds", "") or "",
         enabled=bool(elem.get("isEnabled", True)),
         clickable=bool(elem.get("clickable", False)),
+        scrollable=bool(elem.get("scrollable", False)),
         _center_x=int(elem.get("center_x", 0)),
         _center_y=int(elem.get("center_y", 0)),
     )
 
 
 def wda_source_to_ui_nodes(
-    source: Union[str, dict], scale: float = 1.0
+    source: Union[str, dict],
+    scale: float = 1.0,
+    *,
+    prune_occluded_modals: bool = False,
 ) -> list[UINode]:
     """Convert a full WDA source tree to a universal UINode list."""
-    return [wda_node_to_universal(e) for e in parse_wda_source(source, scale=scale)]
+    return [
+        wda_node_to_universal(e)
+        for e in parse_wda_source(
+            source, scale=scale, prune_occluded_modals=prune_occluded_modals
+        )
+    ]
 
 
 def collect_texts(source: Union[str, dict], scale: float = 1.0) -> list[str]:
@@ -252,6 +394,95 @@ def selector_to_wda_predicate(selector: dict) -> str:
             else:
                 clauses.append(f'type == "{want_str}"')
     return " AND ".join(clauses)
+
+
+def build_server_wda_predicate(selector: dict, *, visible_only: bool = False) -> str:
+    """Build a fast WDA server-side NSPredicate for `/session/<sid>/elements`.
+
+    Note: ``visible == 1`` is intentionally omitted by default because XCUITest
+    hit-test visibility evaluation across giant UITableViews (e.g. iOS Settings)
+    stalls >5s; viewport geometry filtering is performed in Python on matched rects.
+    """
+    if not selector:
+        return ""
+
+    def _q(val: object) -> str:
+        s = str(val or "").replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{s}"'
+
+    clauses: list[str] = []
+    if visible_only:
+        clauses.append("visible == 1")
+    for key, want in selector.items():
+        if want is None or want == "":
+            continue
+        q = _q(want)
+        if key == "text":
+            clauses.append(f"(label == {q} OR value == {q} OR name == {q})")
+        elif key == "text_contains":
+            clauses.append(f"(label CONTAINS {q} OR value CONTAINS {q} OR name CONTAINS {q})")
+        elif key in ("desc", "content_desc"):
+            clauses.append(f"label == {q}")
+        elif key in ("desc_contains", "content_desc_contains"):
+            clauses.append(f"label CONTAINS {q}")
+        elif key == "resource_id":
+            clauses.append(f"name == {q}")
+        elif key == "class_name":
+            want_str = str(want or "")
+            short_cls = _strip_xcui_prefix(want_str)
+            full_cls = _ensure_xcui_prefix(want_str)
+            if short_cls and short_cls != full_cls:
+                clauses.append(f"(type == {_q(full_cls)} OR type == {_q(short_cls)})")
+            else:
+                clauses.append(f"type == {_q(want_str)}")
+        elif key == "enabled":
+            clauses.append("enabled == 1" if bool(want) else "enabled == 0")
+    if len(clauses) <= (1 if visible_only else 0):
+        return ""
+    return " AND ".join(clauses)
+
+
+def find_elements_fast_predicate(
+    client: object, selector: dict, scale: float = 1.0
+) -> Optional[list[dict]]:
+    """Execute server-side WDA predicate lookup when supported by ``client`` (~200ms vs 25s `/source`)."""
+    fn = getattr(client, "find_elements_by_predicate", None)
+    if not callable(fn):
+        return None
+    pred = build_server_wda_predicate(selector, visible_only=False)
+    if not pred:
+        return None
+    raw_hits = fn(pred)
+    if not isinstance(raw_hits, list):
+        return None
+    out: list[dict] = []
+    for node in raw_hits:
+        if not isinstance(node, dict):
+            continue
+        raw_rect = node.get("rect", {}) or {}
+        rect = _scale_rect(raw_rect, scale) if scale != 1.0 else raw_rect
+        cx, cy = _rect_center(rect)
+        node_type = str(node.get("type") or "")
+        short_type = _strip_xcui_prefix(node_type)
+        elem = {
+            "type": node_type,
+            "name": str(node.get("name") or ""),
+            "label": str(node.get("label") or ""),
+            "value": str(node.get("value") or ""),
+            "isEnabled": bool(node.get("isEnabled", True)),
+            "isVisible": True,
+            "clickable": bool(
+                any(k in node_type.lower() for k in ("button", "cell", "link", "switch", "key"))
+            ),
+            "scrollable": short_type in _SCROLLABLE_IOS_TYPES,
+            "rect": rect,
+            "bounds": _bounds_str(rect),
+            "center_x": cx,
+            "center_y": cy,
+        }
+        if match_selector(elem, selector):
+            out.append(elem)
+    return out
 
 
 _IOS_GLOBE_LABELS = frozenset({"next keyboard", "下一个键盘", "次のキーボード"})

@@ -366,6 +366,29 @@ def assess_element_floor(
     return {"allowed": True, "tier": "pass", "matched_term": None, "reason": "ok"}
 
 
+COMPANION_PACKAGE_PROFILES: dict[str, tuple[str, ...]] = {
+    "ios_keyboard": (
+        "com.apple.springboard",
+        "com.apple.mobilenotes",
+        "com.apple.Preferences",
+    ),
+    "android_ime": (
+        "com.android.settings",
+        "com.android.systemui",
+    ),
+    "system_settings": (
+        "com.apple.springboard",
+        "com.apple.Preferences",
+        "com.android.settings",
+    ),
+    "ios_share": (
+        "com.apple.springboard",
+        "com.apple.mobilenotes",
+        "com.apple.SharingViewService",
+    ),
+}
+
+
 @dataclass
 class SafetyPolicyState:
     """Runtime MCP execution safety policy."""
@@ -406,8 +429,13 @@ def _init_policy_from_env() -> SafetyPolicyState:
     target_pkg = os.environ.get("PHONE_PILOT_TARGET_PACKAGE", "").strip()
     extra_raw = os.environ.get("PHONE_PILOT_ALLOWED_PACKAGES", "")
     allowed = {p.strip() for p in extra_raw.split(",") if p.strip()}
+    comp_env = os.environ.get("PHONE_PILOT_COMPANION_PROFILE", "").strip().lower()
+    if comp_env in COMPANION_PACKAGE_PROFILES:
+        allowed.update(COMPANION_PACKAGE_PROFILES[comp_env])
     if target_pkg:
         allowed.add(target_pkg)
+        if mode == "headless_scoped":
+            allowed.add("com.apple.springboard")
     allow_clear = os.environ.get("PHONE_PILOT_ALLOW_SCOPED_CLEAR_DATA", "").strip().lower() in ("1", "true", "yes")
     enforce_floor = os.environ.get("PHONE_PILOT_SAFETY_ENFORCE_FLOOR", "").strip().lower() in (
         "1",
@@ -445,10 +473,12 @@ def set_safety_policy(
     mode: str | None = None,
     target_package: str | None = None,
     allowed_packages: Sequence[str] | None = None,
+    extra_allowed_packages: Sequence[str] | None = None,
+    companion_profile: str | None = None,
     allow_scoped_clear_data: bool | None = None,
     enforce_floor: bool | None = None,
 ) -> dict[str, Any]:
-    """Configure runtime MCP safety policy (e.g. ``headless_scoped`` for background subagents)."""
+    """Configure runtime MCP safety policy (supports ``companion_profile`` & ``extra_allowed_packages``)."""
     global _policy_state
     with _policy_lock:
         if _policy_state is None:
@@ -468,6 +498,20 @@ def set_safety_policy(
             _policy_state.allowed_packages = {p.strip() for p in allowed_packages if p and p.strip()}
             if _policy_state.target_package:
                 _policy_state.allowed_packages.add(_policy_state.target_package)
+        if companion_profile is not None and companion_profile.strip():
+            prof_key = companion_profile.strip().lower()
+            if prof_key not in COMPANION_PACKAGE_PROFILES:
+                raise ValueError(
+                    f"Unknown companion_profile {companion_profile!r}; "
+                    f"valid profiles: {sorted(COMPANION_PACKAGE_PROFILES)}"
+                )
+            _policy_state.allowed_packages.update(COMPANION_PACKAGE_PROFILES[prof_key])
+        if extra_allowed_packages is not None:
+            _policy_state.allowed_packages.update(
+                p.strip() for p in extra_allowed_packages if p and p.strip()
+            )
+        if _policy_state.mode == "headless_scoped" and _policy_state.target_package:
+            _policy_state.allowed_packages.add("com.apple.springboard")
         if allow_scoped_clear_data is not None:
             _policy_state.allow_scoped_clear_data = bool(allow_scoped_clear_data)
         if enforce_floor is not None:
@@ -886,7 +930,7 @@ def evaluate_mcp_tool_safety(
                 "error": "SAFETY_BLOCKED",
                 "policy": "headless_scoped",
                 "tool": tool_name,
-                "reason": f"off_target_package:{pkg} != {pol.target_package}",
+                "reason": f"off_target_package:{pkg} not in {sorted(pol.allowed_packages)}",
             }
 
     if tool_name == "phone_tap_text":

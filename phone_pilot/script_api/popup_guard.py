@@ -475,7 +475,12 @@ class PopupGuard:
         if ad_res:
             return ad_res
 
-        # 5. 动态视频广告或自定义遮罩触发 ui_not_idle / 空节点时，走单帧 OCR 识别关闭/跳过按钮
+        # 5. 全屏商业 VIP / 订阅付费墙（含左上/右上角伪装标签或纯图形 [×] 关闭键）安全零内购关闭
+        vip_res = self._dismiss_vip_paywall(nodes)
+        if vip_res:
+            return vip_res
+
+        # 6. 动态视频广告或自定义遮罩触发 ui_not_idle / 空节点时，走单帧 OCR 识别关闭/跳过按钮
         if (ui_not_idle or has_dialog_window) and not nodes:
             ocr_res = self._dismiss_by_ocr_fallback()
             if ocr_res:
@@ -605,6 +610,160 @@ class PopupGuard:
                         }
         except Exception:
             pass
+        return None
+
+    def _dismiss_vip_paywall(self, nodes: Sequence["UINode"]) -> Optional[dict]:
+        """Safely dismiss commercial VIP/subscription paywalls (including mislabeled corner [X] buttons)."""
+        from phone_pilot.ios.ui.automator import detect_ios_paywall_overlay
+
+        if not nodes or not detect_ios_paywall_overlay(list(nodes)):
+            return None
+
+        forbidden_tap_words = (
+            "restore",
+            "subscribe",
+            "continue",
+            "trial",
+            "unlock",
+            "purchase",
+            "buy",
+            "pay",
+            "terms",
+            "privacy",
+            "policy",
+            "redeem",
+            "恢复",
+            "订阅",
+            "继续",
+            "试用",
+            "购买",
+            "支付",
+            "协议",
+            "隐私",
+        )
+        explicit_close_words = (
+            "close",
+            "dismiss",
+            "not now",
+            "maybe later",
+            "no thanks",
+            "skip",
+            "关闭",
+            "跳过",
+            "暂不",
+            "以后再说",
+            "閉じる",
+            "スキップ",
+        )
+        close_glyphs = ("×", "✕", "✖", "╳")
+
+        sw, sh = 0, 0
+        try:
+            sz = self._ctx.driver.screen.get_screen_size()
+            if isinstance(sz, (tuple, list)) and len(sz) == 2:
+                sw, sh = int(sz[0] or 0), int(sz[1] or 0)
+        except Exception:
+            sw, sh = 0, 0
+        if sw <= 0 or sh <= 0:
+            max_x = max(((n.bounds_tuple() or (0, 0, 0, 0))[2] for n in nodes), default=1080)
+            max_y = max(((n.bounds_tuple() or (0, 0, 0, 0))[3] for n in nodes), default=2400)
+            sw, sh = max(320, max_x), max(568, max_y)
+
+        forbidden_boxes: list[tuple[int, int, int, int]] = []
+        for n in nodes:
+            b = n.bounds_tuple() if hasattr(n, "bounds_tuple") else None
+            c = n.center() if hasattr(n, "center") else None
+            nt = str(getattr(n, "text", "") or "").strip()
+            nd = str(getattr(n, "content_desc", "") or "").strip()
+            rid = str(getattr(n, "resource_id", "") or "").strip()
+            comb_low = f"{nt} {nd} {rid}".lower()
+            if any(fw in comb_low for fw in forbidden_tap_words):
+                if b:
+                    forbidden_boxes.append(b)
+                continue
+            if not c:
+                continue
+            if (
+                nt in close_glyphs
+                or nd in close_glyphs
+                or any(cw in comb_low for cw in explicit_close_words)
+            ):
+                self._ctx.driver.input.tap(int(c[0]), int(c[1]))
+                time.sleep(0.45)
+                return {
+                    "popup_type": "vip_paywall",
+                    "dismiss_text": nt or nd or rid or "close",
+                    "detect_method": "vip_paywall_explicit_close",
+                    "center": [int(c[0]), int(c[1])],
+                }
+
+        def _hits_forbidden(px: int, py: int) -> bool:
+            return any(
+                (fb[0] - 12) <= px <= (fb[2] + 12) and (fb[1] - 12) <= py <= (fb[3] + 12)
+                for fb in forbidden_boxes
+            )
+
+        try:
+            from phone_pilot.extensions.vision.icon_detect import detect_pure_graphic_icons
+
+            png_bytes = self._ctx.driver.screen.screenshot()
+            if isinstance(png_bytes, (bytes, bytearray)) and len(png_bytes) > 64:
+                icons = detect_pure_graphic_icons(
+                    bytes(png_bytes),
+                    roi=(0, 0, sw, max(120, int(sh * 0.18))),
+                    existing_elements=[],
+                    max_icons=6,
+                )
+                for ic in icons:
+                    cx, cy = int(ic["center"][0]), int(ic["center"][1])
+                    in_corner = cx <= int(sw * 0.22) or cx >= int(sw * 0.78)
+                    if (
+                        (ic.get("icon_kind") == "close_x" or in_corner)
+                        and not _hits_forbidden(cx, cy)
+                    ):
+                        self._ctx.driver.input.tap(cx, cy)
+                        time.sleep(0.45)
+                        return {
+                            "popup_type": "vip_paywall",
+                            "dismiss_text": str(ic.get("label") or "[icon:close_x]"),
+                            "detect_method": "vip_paywall_cv_corner_icon",
+                            "center": [cx, cy],
+                        }
+        except Exception:
+            pass
+
+        corner_candidates: list[tuple[int, int, int, str]] = []
+        for n in nodes:
+            b = n.bounds_tuple() if hasattr(n, "bounds_tuple") else None
+            c = n.center() if hasattr(n, "center") else None
+            if not b or not c:
+                continue
+            bw, bh = max(1, b[2] - b[0]), max(1, b[3] - b[1])
+            cx, cy = int(c[0]), int(c[1])
+            cls_low = str(getattr(n, "class_name", "") or "").lower()
+            nt = str(getattr(n, "text", "") or getattr(n, "content_desc", "") or "").strip()
+            if (
+                cy <= int(sh * 0.16)
+                and (cx <= int(sw * 0.20) or cx >= int(sw * 0.80))
+                and bw <= int(sw * 0.18)
+                and bh <= int(sh * 0.08)
+                and (bool(getattr(n, "clickable", False)) or "button" in cls_low or "image" in cls_low)
+                and not _hits_forbidden(cx, cy)
+            ):
+                area = bw * bh
+                corner_candidates.append((area, cx, cy, nt or "corner_close"))
+        if corner_candidates:
+            corner_candidates.sort(key=lambda item: item[0])
+            _, tx, ty, t_lbl = corner_candidates[0]
+            self._ctx.driver.input.tap(tx, ty)
+            time.sleep(0.45)
+            return {
+                "popup_type": "vip_paywall",
+                "dismiss_text": t_lbl,
+                "detect_method": "vip_paywall_mislabeled_corner_button",
+                "center": [tx, ty],
+            }
+
         return None
 
     def add_rule(self, rule: PopupRule) -> None:

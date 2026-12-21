@@ -340,3 +340,59 @@ class StdlibWdaClient:
     def locked(self) -> bool:
         resp = self.http.get("/wda/locked", timeout_s=4.0)
         return bool(resp.get("value")) if isinstance(resp, dict) else False
+
+    def find_elements_by_predicate(
+        self, predicate: str, *, max_items: int = 5
+    ) -> list[dict[str, Any]]:
+        """Query WDA server-side via NSPredicate without serializing full `/source` tree."""
+        pred = (predicate or "").strip()
+        if not pred:
+            return []
+
+        def _query(sid: str) -> list[dict[str, Any]]:
+            resp = self.http.post(
+                f"/session/{sid}/elements",
+                data={"using": "predicate string", "value": pred},
+                timeout_s=5.0,
+            )
+            raw_list = resp.get("value") if isinstance(resp, dict) else None
+            if not isinstance(raw_list, list) or not raw_list:
+                return []
+            out: list[dict[str, Any]] = []
+            for item in raw_list[: max(1, int(max_items))]:
+                if not isinstance(item, dict):
+                    continue
+                eid = item.get("ELEMENT") or item.get("element-6066-11e4-a52e-4f735466cecf")
+                if not eid:
+                    continue
+                try:
+                    rect_r = self.http.get(f"/session/{sid}/element/{eid}/rect", timeout_s=2.0)
+                    rect = (rect_r.get("value") if isinstance(rect_r, dict) else None) or {}
+                    if not isinstance(rect, dict):
+                        continue
+                    rx = int(round(float(rect.get("x", 0) or 0)))
+                    ry = int(round(float(rect.get("y", 0) or 0)))
+                    rw = int(round(float(rect.get("width", 0) or 0)))
+                    rh = int(round(float(rect.get("height", 0) or 0)))
+                    if rw <= 0 or rh <= 0 or (ry + rh) <= 0:
+                        continue
+                    txt_r = self.http.get(f"/session/{sid}/element/{eid}/text", timeout_s=2.0)
+                    lbl = str((txt_r.get("value") if isinstance(txt_r, dict) else None) or "")
+                    tp_r = self.http.get(f"/session/{sid}/element/{eid}/name", timeout_s=2.0)
+                    tp = str((tp_r.get("value") if isinstance(tp_r, dict) else None) or "XCUIElementTypeAny")
+                    out.append(
+                        {
+                            "type": tp,
+                            "name": lbl,
+                            "label": lbl,
+                            "value": "",
+                            "isEnabled": True,
+                            "isVisible": True,
+                            "rect": {"x": rx, "y": ry, "width": rw, "height": rh},
+                        }
+                    )
+                except Exception:
+                    continue
+            return out
+
+        return self._with_session(_query)

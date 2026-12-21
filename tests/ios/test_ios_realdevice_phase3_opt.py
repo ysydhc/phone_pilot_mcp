@@ -223,3 +223,279 @@ def test_screenrecord_fresh_process_auto_bootstraps_mjpeg_forward(tmp_path):
     boot_mock.assert_called_once_with(FAKE_UDID)
     assert probe_calls == ["http://127.0.0.1:9100", "http://127.0.0.1:19100"]
 
+
+def test_ios_scrollable_derivation_and_offscreen_ghost_pruning():
+    """[pp #1] ScrollView/Table/CollectionView must map scrollable=True and prune offscreen negative-Y nodes."""
+    from phone_pilot.ios.ui import automator
+    from phone_pilot.mcp._page_state_tools import _collect_page_elements
+
+    wda_tree = {
+        "type": "XCUIElementTypeApplication",
+        "rect": {"x": 0, "y": 0, "width": 440, "height": 956},
+        "children": [
+            {
+                "type": "XCUIElementTypeCollectionView",
+                "rect": {"x": 0, "y": 80, "width": 440, "height": 800},
+                "children": [
+                    {
+                        "type": "XCUIElementTypeStaticText",
+                        "label": "GhostHotOffscreen",
+                        "rect": {"x": 185, "y": -293, "width": 30, "height": 17},
+                    },
+                    {
+                        "type": "XCUIElementTypeCell",
+                        "label": "Anime Theme",
+                        "rect": {"x": 20, "y": 150, "width": 180, "height": 220},
+                    },
+                ],
+            }
+        ],
+    }
+    ui_nodes = automator.wda_source_to_ui_nodes(wda_tree, scale=3.0)
+    assert any(n.scrollable for n in ui_nodes)
+
+    fake_drv = type(
+        "_Drv",
+        (),
+        {
+            "ui": type("_UI", (), {"dump_ui_nodes": lambda self: ui_nodes})(),
+            "screen": type("_Scr", (), {"get_screen_size": lambda self: (1320, 2868)})(),
+        },
+    )()
+    elems, scroll_areas, _ = _collect_page_elements(fake_drv, include_invisible=False, allow_ocr_fallback=False)
+    assert len(scroll_areas) == 1
+    assert scroll_areas[0]["direction"] == "vertical"
+    labels = [e["label"] for e in elems]
+    assert "Anime Theme" in labels
+    assert "GhostHotOffscreen" not in labels
+
+
+def test_go_back_same_bundle_ui_delta_no_false_warning_and_navbar_fallback():
+    """[pp #2] go_back must clear false warning on intra-app UI delta and tap Back button when swipe is ignored."""
+    # Case A: Edge swipe changes top-bar signature inside same bundle -> NO false warning!
+    c1 = MagicMock()
+    c1.window_size.return_value = (440, 956)
+    c1.app_current.side_effect = [{"bundleId": "com.demo.app"}, {"bundleId": "com.demo.app"}]
+    c1.find_elements_by_predicate.side_effect = [
+        [{"type": "XCUIElementTypeButton", "name": "Back", "label": "Back", "rect": {"x": 12, "y": 54, "width": 60, "height": 36}}],
+        [{"type": "XCUIElementTypeStaticText", "name": "Home", "label": "Home", "rect": {"x": 180, "y": 54, "width": 80, "height": 36}}],
+    ]
+    with patch("phone_pilot.ios.driver._wda_call", side_effect=lambda s, fn: fn(c1)):
+        r1 = iOSDriver(FAKE_UDID).go_back()
+    assert r1["ok"] is True
+    assert "warning" not in r1
+    assert r1["method"] == "edge_swipe"
+
+    # Case B: Edge swipe is ignored (same top-bar signature) -> auto-taps top-left Back button!
+    c2 = MagicMock()
+    c2.window_size.return_value = (440, 956)
+    c2.app_current.side_effect = [{"bundleId": "com.demo.app"}, {"bundleId": "com.demo.app"}]
+    subpage_bar = [{"type": "XCUIElementTypeButton", "name": "Back", "label": "Back", "rect": {"x": 12, "y": 54, "width": 60, "height": 36}}]
+    home_bar = [{"type": "XCUIElementTypeStaticText", "name": "Settings", "label": "Settings", "rect": {"x": 170, "y": 54, "width": 100, "height": 36}}]
+    c2.find_elements_by_predicate.side_effect = [subpage_bar, subpage_bar, home_bar]
+    with patch("phone_pilot.ios.driver._wda_call", side_effect=lambda s, fn: fn(c2)):
+        r2 = iOSDriver(FAKE_UDID).go_back()
+    assert r2["ok"] is True
+    assert "warning" not in r2
+    assert r2["method"] == "navbar_or_modal_back"
+    c2.tap.assert_called_once_with(42, 72)
+
+
+def test_vip_paywall_occluded_feed_pruning_and_mislabeled_corner_close():
+    """[pp #3] overFullScreen VIP paywall must prune occluded feed cells and dismiss mislabeled corner [X]."""
+    from phone_pilot.ios.ui import automator
+    from phone_pilot.script_api.popup_guard import PopupGuard
+
+    paywall_tree = {
+        "type": "XCUIElementTypeApplication",
+        "rect": {"x": 0, "y": 0, "width": 440, "height": 956},
+        "children": [
+            {
+                "type": "XCUIElementTypeWindow",
+                "rect": {"x": 0, "y": 0, "width": 440, "height": 956},
+                "children": [
+                    {
+                        "type": "XCUIElementTypeCollectionView",
+                        "rect": {"x": 0, "y": 80, "width": 440, "height": 820},
+                        "children": [
+                            {"type": "XCUIElementTypeCell", "label": "OccludedFontCell", "rect": {"x": 20, "y": 200, "width": 180, "height": 90}},
+                        ],
+                    },
+                    {
+                        "type": "XCUIElementTypeOther",
+                        "rect": {"x": 0, "y": 0, "width": 440, "height": 956},
+                        "children": [
+                            # Top-left [X] mislabeled as 'Fonts' (exact commercial app pattern)
+                            {"type": "XCUIElementTypeButton", "label": "Fonts", "rect": {"x": 22, "y": 64, "width": 22, "height": 22}},
+                            {"type": "XCUIElementTypeButton", "label": "Restore", "rect": {"x": 350, "y": 64, "width": 70, "height": 24}},
+                            {"type": "XCUIElementTypeStaticText", "label": "Unlock VIP Pro Features", "rect": {"x": 60, "y": 320, "width": 320, "height": 40}},
+                            {"type": "XCUIElementTypeButton", "label": "Start Free Trial", "rect": {"x": 40, "y": 780, "width": 360, "height": 56}},
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    pruned_nodes = automator.wda_source_to_ui_nodes(paywall_tree, scale=3.0, prune_occluded_modals=True)
+    pruned_texts = [n.text for n in pruned_nodes]
+    assert "OccludedFontCell" not in pruned_texts
+    assert "Unlock VIP Pro Features" in pruned_texts
+
+    tapped: list[tuple[int, int]] = []
+    ctx = type(
+        "_Ctx",
+        (),
+        {
+            "driver": type(
+                "_PDrv",
+                (),
+                {
+                    "platform": "ios",
+                    "ui": type("_PUI", (), {"dump_ui_nodes": lambda self: pruned_nodes, "get_current_activity": lambda self: {"package": "com.demo.kb", "activity": ""}})(),
+                    "screen": type("_PScr", (), {"get_screen_size": lambda self: (1320, 2868), "screenshot": lambda self: b""})(),
+                    "input": type("_PIn", (), {"tap": lambda self, x, y: tapped.append((x, y))})(),
+                },
+            )()
+        },
+    )()
+    guard = PopupGuard(ctx)
+    dismissed = guard._dismiss_vip_paywall(pruned_nodes)
+    assert dismissed is not None
+    assert dismissed["popup_type"] == "vip_paywall"
+    # Tapped top-left mislabeled [X] (~99, 225), NEVER Restore (~1155, 228) or Start Free Trial!
+    assert len(tapped) == 1
+    assert tapped[0][0] < 200 and tapped[0][1] < 320
+
+
+def test_sparse_hybrid_page_auto_enriches_ocr_and_icons():
+    """[pp #4] Sparse 6-node hybrid page must auto-run vision enrichment and set ui_source='uia+vision_hybrid'."""
+    import asyncio
+    from PIL import ImageDraw
+    from phone_pilot.core import ui_snapshot_cache
+    from phone_pilot.core.ui_node import UINode
+    from phone_pilot.mcp._page_state_tools import phone_get_page_state
+
+    ui_snapshot_cache.invalidate()
+    sparse_nodes = [
+        UINode(text="Back", class_name="XCUIElementTypeButton", bounds="[30,140][150,210]", clickable=True),
+        UINode(text="AI Studio", class_name="XCUIElementTypeStaticText", bounds="[480,145][840,205]"),
+        UINode(text="Toolbar", class_name="XCUIElementTypeToolbar", bounds="[0,2650][1320,2868]"),
+    ]
+    canvas_im = Image.new("RGB", (600, 1200), (245, 245, 248))
+    draw = ImageDraw.Draw(canvas_im)
+    # Draw crisp pure-graphic [X] button in top-right corner
+    draw.ellipse((515, 75, 565, 125), fill=(40, 40, 45))
+    draw.line((528, 88, 552, 112), fill=(255, 255, 255), width=4)
+    draw.line((552, 88, 528, 112), fill=(255, 255, 255), width=4)
+    buf = io.BytesIO()
+    canvas_im.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    fake_drv = type(
+        "_HDrv",
+        (),
+        {
+            "platform": "ios",
+            "ui": type(
+                "_HUI",
+                (),
+                {
+                    "dump_ui_nodes": lambda self: sparse_nodes,
+                    "get_current_activity": lambda self: {"ok": True, "package": "com.demo.hybrid", "activity": ""},
+                },
+            )(),
+            "screen": type(
+                "_HScr",
+                (),
+                {
+                    "get_screen_size": lambda self: (600, 1200),
+                    "screenshot": lambda self: png_bytes,
+                },
+            )(),
+        },
+    )()
+
+    with (
+        patch("phone_pilot.mcp._page_state_tools._resolve_device_serial", return_value=("sim-hybrid-1", "ios", None)),
+        patch("phone_pilot.mcp._page_state_tools.get_driver", return_value=fake_drv),
+        patch(
+            "phone_pilot.mcp._page_state_tools._ocr_fallback_elements_and_texts",
+            return_value=(
+                [
+                    {
+                        "index": 0,
+                        "type": "text",
+                        "label": "Generate Custom Sticker",
+                        "center": [300, 620],
+                        "bounds": [140, 590, 460, 650],
+                        "clickable": True,
+                        "scrollable": False,
+                        "resource_id": "",
+                    }
+                ],
+                ["Generate Custom Sticker"],
+            ),
+        ),
+    ):
+        ps = asyncio.run(phone_get_page_state(device_serial="sim-hybrid-1", platform="ios"))
+
+    assert ps["ok"] is True
+    assert ps["ui_source"] == "uia+vision_hybrid"
+    labels = [e["label"] for e in ps["elements"]]
+    assert "Generate Custom Sticker" in labels
+
+
+def test_wda_server_side_predicate_fast_lookup():
+    """[pp #5] Cold-cache find_elements must use server-side predicate without dumping giant /source."""
+    from phone_pilot.core import ui_snapshot_cache
+
+    ui_snapshot_cache.invalidate()
+    client = MagicMock()
+    client.scale = 3.0
+    client.find_elements_by_predicate.return_value = [
+        {
+            "type": "XCUIElementTypeCell",
+            "name": "General",
+            "label": "通用",
+            "value": "",
+            "isEnabled": True,
+            "isVisible": True,
+            "rect": {"x": 16, "y": 280, "width": 408, "height": 48},
+        }
+    ]
+    ui_drv = iOSUIDriver(FAKE_UDID)
+    ui_drv._screen_size_cache = (1320, 2868)
+    with patch("phone_pilot.ios.driver._wda_call", side_effect=lambda s, fn: fn(client)):
+        hits = ui_drv.find_elements({"text_contains": "通用"})
+
+    assert len(hits) == 1
+    assert hits[0]["label"] == "通用"
+    assert hits[0]["center_x"] == 660
+    client.source.assert_not_called()
+
+
+def test_safety_policy_companion_profile_ios_keyboard_and_extra_packages():
+    """[MobileQA #7] companion_profile='ios_keyboard' allows Notes/Preferences while blocking unrelated apps & purchases."""
+    from phone_pilot.core.guard.safety_floor import (
+        evaluate_mcp_tool_safety,
+        reset_safety_policy,
+        set_safety_policy,
+    )
+
+    try:
+        pol = set_safety_policy(
+            mode="headless_scoped",
+            target_package="com.demo.ime",
+            companion_profile="ios_keyboard",
+        )
+        assert "com.apple.mobilenotes" in pol["allowed_packages"]
+        assert "com.apple.Preferences" in pol["allowed_packages"]
+        assert evaluate_mcp_tool_safety("phone_launch_app", {"package": "com.apple.mobilenotes"}) is None
+        blocked_pkg = evaluate_mcp_tool_safety("phone_launch_app", {"package": "com.unrelated.game"})
+        assert blocked_pkg is not None and blocked_pkg["error"] == "SAFETY_BLOCKED"
+        blocked_buy = evaluate_mcp_tool_safety("phone_tap_text", {"text": "Confirm Purchase"})
+        assert blocked_buy is not None and blocked_buy["error"] == "SAFETY_BLOCKED"
+    finally:
+        reset_safety_policy()
+
+

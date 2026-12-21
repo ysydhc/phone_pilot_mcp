@@ -94,14 +94,18 @@ def register_safety_policy_tools(mcp_server: Any) -> None:
         mode: str = "",
         target_package: str = "",
         allowed_packages: list[str] | None = None,
+        extra_allowed_packages: list[str] | None = None,
+        companion_profile: str = "",
         allow_scoped_clear_data: bool | None = None,
         enforce_floor: bool | None = None,
     ) -> dict[str, Any]:
-        """查询或配置 MCP 运行时安全策略门（standard / headless_scoped / dry_run + 全入口词表地板开关）。
+        """查询或配置 MCP 运行时安全策略门（standard / headless_scoped / dry_run + 跨包宿主模板）。
         Query or configure runtime MCP execution safety policy.
 
         - ``headless_scoped``: 供后台无人值守 Subagent 直连 MCP 巡检使用；包内读写免确认直通，
           卸载/越界跳转/高危词表直接返回结构化 ``SAFETY_BLOCKED`` 而非阻塞挂起。
+        - ``companion_profile``: 跨进程/系统扩展受控白名单模板（``ios_keyboard`` / ``android_ime`` / ``system_settings`` / ``ios_share``）。
+        - ``extra_allowed_packages``: 增量追加允许交互的协同包名列表（如输入法宿主备忘录 ``com.apple.mobilenotes``）。
         - ``dry_run``: 零副作用预演态，动作类工具仅返回规划参数不实际派发设备事件。
         - ``enforce_floor``: 在 ``standard`` 模式下也开启全入口（坐标/元素编号/文案/输入提交）11 国高危词表地板拦截。
         """
@@ -109,6 +113,8 @@ def register_safety_policy_tools(mcp_server: Any) -> None:
             not mode
             and not target_package
             and allowed_packages is None
+            and extra_allowed_packages is None
+            and not companion_profile
             and allow_scoped_clear_data is None
             and enforce_floor is None
         ):
@@ -126,6 +132,8 @@ def register_safety_policy_tools(mcp_server: Any) -> None:
                 mode=mode if mode else None,
                 target_package=target_package if target_package else None,
                 allowed_packages=allowed_packages,
+                extra_allowed_packages=extra_allowed_packages,
+                companion_profile=companion_profile if companion_profile else None,
                 allow_scoped_clear_data=allow_scoped_clear_data,
                 enforce_floor=enforce_floor,
             )

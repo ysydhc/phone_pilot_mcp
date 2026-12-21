@@ -696,8 +696,10 @@ class iOSUIDriver:
         return self._source()
 
     def dump_ui_nodes(self) -> list:
-        """Dump UI hierarchy as universal UINode list (in physical pixels)."""
-        return automator.wda_source_to_ui_nodes(self._source(), scale=self._get_scale())
+        """Dump UI hierarchy as universal UINode list (in physical pixels, pruning occluded modal feeds)."""
+        return automator.wda_source_to_ui_nodes(
+            self._source(), scale=self._get_scale(), prune_occluded_modals=True
+        )
 
     def get_element_full_text(
         self,
@@ -744,10 +746,28 @@ class iOSUIDriver:
         return texts
 
     def find_elements(self, selector: dict) -> list[dict]:
-        """Find UI elements matching selector. Each result contains center_x/center_y and visibility info."""
-        raw_results = automator.find_in_source(
-            self._source(), selector, scale=self._get_scale()
-        )
+        """Find UI elements matching selector (uses WDA server-side predicate fast-path on cold cache)."""
+        if not selector:
+            return []
+        scale = self._get_scale()
+        cached_src = ui_snapshot_cache.get_snapshot(("ios", self._serial, "wda_source"))
+        if isinstance(cached_src, str) and cached_src:
+            raw_results = automator.find_in_source(cached_src, selector, scale=scale)
+            raw_results = self._hydrate_if_truncated(raw_results)
+            return self._enrich_with_visibility(raw_results)
+
+        def _fast_lookup(client):
+            return automator.find_elements_fast_predicate(client, selector, scale=scale)
+
+        try:
+            fast_hits = _wda_call(self._serial, _fast_lookup)
+        except Exception:
+            fast_hits = None
+        if isinstance(fast_hits, list):
+            fast_hits = self._hydrate_if_truncated(fast_hits)
+            return self._enrich_with_visibility(fast_hits)
+
+        raw_results = automator.find_in_source(self._source(), selector, scale=scale)
         raw_results = self._hydrate_if_truncated(raw_results)
         return self._enrich_with_visibility(raw_results)
 
@@ -1148,27 +1168,123 @@ class iOSDriver:
 
     def go_back(self) -> dict:
         """
-        iOS has no global back button. Degrade to a left-edge swipe and verify
-        the foreground state actually changed (design §4.6 / Plan T9b).
+        Navigate back on iOS via fluid W3C left-edge swipe, verifying UI state delta
+        via lightweight NavigationBar/Button predicate snapshot and auto-falling back
+        to top-left Back or modal Close controls when edge-swipe is disabled.
         """
+        import time
+
+        def _probe_top_controls(client, pt_w: int, pt_h: int) -> tuple[str, Optional[tuple[int, int]]]:
+            pred_fn = getattr(client, "find_elements_by_predicate", None)
+            if not callable(pred_fn):
+                return "", None
+            try:
+                hits = pred_fn(
+                    'type == "XCUIElementTypeNavigationBar" OR type == "XCUIElementTypeButton"',
+                    max_items=4,
+                )
+            except Exception:
+                return "", None
+            if not isinstance(hits, list) or not hits:
+                return "", None
+            sig_parts: list[str] = []
+            best_back: Optional[tuple[int, int, int]] = None
+            back_tokens = ("back", "返回", "戻る", "<", "‹")
+            close_tokens = ("close", "dismiss", "cancel", "关闭", "取消", "閉じる", "×", "✕")
+            for h in hits:
+                if not isinstance(h, dict):
+                    continue
+                r = h.get("rect") or {}
+                rx, ry = int(r.get("x", 0) or 0), int(r.get("y", 0) or 0)
+                rw, rh = int(r.get("width", 0) or 0), int(r.get("height", 0) or 0)
+                lbl = str(h.get("label") or "").strip()
+                nm = str(h.get("name") or "").strip()
+                tp = str(h.get("type") or "")
+                sig_parts.append(f"{tp}:{nm}:{lbl}:{rx},{ry},{rw},{rh}")
+                if rw <= 0 or rh <= 0 or "NavigationBar" in tp:
+                    continue
+                cx_pt, cy_pt = rx + rw // 2, ry + rh // 2
+                comb = f"{lbl} {nm}".lower()
+                if cy_pt <= int(pt_h * 0.18):
+                    if any(bt == lbl.lower() or bt in comb for bt in back_tokens) and cx_pt <= int(pt_w * 0.35):
+                        cand = (0, cx_pt, cy_pt)
+                        if best_back is None or cand < best_back:
+                            best_back = cand
+                    elif any(ct == lbl.lower() or ct in comb for ct in close_tokens) and (
+                        cx_pt <= int(pt_w * 0.22) or cx_pt >= int(pt_w * 0.78)
+                    ):
+                        cand = (1, cx_pt, cy_pt)
+                        if best_back is None or cand < best_back:
+                            best_back = cand
+                    elif "Button" in tp and cx_pt <= int(pt_w * 0.22) and rw <= int(pt_w * 0.30):
+                        cand = (2, cx_pt, cy_pt)
+                        if best_back is None or cand < best_back:
+                            best_back = cand
+            back_pt = (best_back[1], best_back[2]) if best_back is not None else None
+            return "|".join(sig_parts), back_pt
 
         def _do(client):
+            pt_w, pt_h = 390, 844
+            try:
+                ws = client.window_size()
+                if (
+                    isinstance(ws, (tuple, list))
+                    and len(ws) == 2
+                    and isinstance(ws[0], (int, float))
+                    and int(ws[0]) > 0
+                ):
+                    pt_w, pt_h = int(ws[0]), int(ws[1])
+            except Exception:
+                pass
+
             before = ""
             try:
                 info = client.app_current()
                 before = info.get("bundleId", "") if isinstance(info, dict) else ""
             except Exception:
                 before = ""
-            # left-edge swipe back (start slightly inside bezel so UIScreenEdgePanGestureRecognizer triggers)
-            client.swipe(4, 400, 260, 400, 0.2)
+
+            before_sig, fallback_back_pt = _probe_top_controls(client, pt_w, pt_h)
+
+            # 1) Primary: fluid W3C left-edge swipe back
+            mid_y = max(200, int(pt_h * 0.46))
+            end_x = max(240, int(pt_w * 0.64))
+            client.swipe(6, mid_y, end_x, mid_y, 0.22)
+            time.sleep(0.25)
+
             after = ""
             try:
                 info2 = client.app_current()
                 after = info2.get("bundleId", "") if isinstance(info2, dict) else ""
             except Exception:
                 after = ""
-            res = {"ok": True, "engine": "wda"}
-            if before and after and before == after:
+
+            if before and after and before != after:
+                return {"ok": True, "engine": "wda", "method": "edge_swipe"}
+
+            after_sig, after_back_pt = _probe_top_controls(client, pt_w, pt_h)
+            if before_sig and after_sig and before_sig != after_sig:
+                return {"ok": True, "engine": "wda", "method": "edge_swipe"}
+
+            # 2) Fallback: tap top-left NavigationBar Back or modal corner Close button if edge-swipe was ignored
+            tap_target = fallback_back_pt or after_back_pt
+            if before_sig and before_sig == after_sig and tap_target is not None:
+                try:
+                    client.tap(int(tap_target[0]), int(tap_target[1]))
+                    time.sleep(0.25)
+                    after_sig2, _ = _probe_top_controls(client, pt_w, pt_h)
+                    if after_sig2 != before_sig:
+                        return {
+                            "ok": True,
+                            "engine": "wda",
+                            "method": "navbar_or_modal_back",
+                            "tapped_pt": [int(tap_target[0]), int(tap_target[1])],
+                        }
+                except Exception:
+                    pass
+
+            res: dict = {"ok": True, "engine": "wda"}
+            if (before and after and before == after) and (not before_sig or before_sig == after_sig):
                 res["warning"] = "go_back_may_not_have_worked"
             return res
 
