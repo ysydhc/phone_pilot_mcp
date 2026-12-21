@@ -217,9 +217,14 @@
     "name": "phone_tap_text"
   },
   {
-    "description": "从 (x1, y1) 滑动到 (x2, y2)。\nSwipe from start coordinates to end coordinates.\n\nParameters / 参数:\n    device_serial: 设备序列号 / Device serial\n    x1, y1: 起始坐标（像素） / Start coordinates in pixels\n    x2, y2: 结束坐标（像素） / End coordinates in pixels\n    platform: 平台类型 / Platform type\n    duration_ms: 滑动持续时间（毫秒），默认 300 / Swipe duration ms, default 300\n\nReturns / 返回值:\n    dict: {\"ok\": True, \"x1\", \"y1\", \"x2\", \"y2\", \"platform\"} 或 {\"ok\": False, \"error\": str}\n",
+    "description": "从 (x1, y1) 滑动到 (x2, y2)（支持像素或 0..1000 归一化坐标）。\nSwipe from start coordinates to end coordinates (supports pixels or norm1000).\n\nParameters / 参数:\n    device_serial: 设备序列号 / Device serial\n    x1, y1: 起始坐标（pixels 或 norm1000） / Start coordinates\n    x2, y2: 结束坐标（pixels 或 norm1000） / End coordinates\n    platform: 平台类型 / Platform type\n    duration_ms: 滑动持续时间（毫秒），默认 300 / Swipe duration ms, default 300\n    coord_space: 坐标空间：\"pixels\"（默认）| \"norm1000\"（0..1000 归一化网格）/ Coordinate space\n\nReturns / 返回值:\n    dict: {\"ok\": True, \"x1\", \"y1\", \"x2\", \"y2\", \"platform\"} 或 {\"ok\": False, \"error\": str}\n",
     "inputSchema": {
       "properties": {
+        "coord_space": {
+          "default": "pixels",
+          "title": "Coord Space",
+          "type": "string"
+        },
         "device_serial": {
           "title": "Device Serial",
           "type": "string"
@@ -733,12 +738,17 @@
     "name": "phone_install_app"
   },
   {
-    "description": "获取当前页面完整状态快照（LLM 最优交互工具）。\nGet complete page state snapshot in one call — optimized for LLM decision-making.\n\nParameters / 参数:\n    device_serial: 设备序列号，空则自动检测 / Device serial, auto-detect if empty\n    platform: \"android\" | \"harmony\" | \"auto\" / Platform type\n    include_invisible: 是否包含不可见元素，默认 False / Include invisible elements\n    include_screenshot: 是否返回 base64 截图，默认 False / Include base64 screenshot\n    annotate_elements: 是否返回元素标注截图，默认 False / Include annotated screenshot with element boxes and indices\n    focus: 可选聚焦关键词或正则，非空时对返回元素做语义投影压缩 / Optional focus query or regex for semantic projection\n    compress_screenshot: 是否对返回截图做缩放与 JPEG 压缩，默认 True / Compress screenshot as JPEG, default True\n\nReturns / 返回值:\n    dict: {\n        \"ok\": True,\n        \"activity\": {\"package\": str, \"activity\": str},\n        \"screen\": {\"width\": int, \"height\": int},\n        \"elements\": [\n            {\n                \"index\": int,           # 元素编号（用于 phone_tap_element）\n                \"type\": str,            # 元素类型 (button/input/text/toggle/image/...)\n                \"label\": str,           # 显示文本/描述\n                \"center\": [x, y],       # 中心坐标\n                \"bounds\": [x1,y1,x2,y2],# 边界坐标\n                \"clickable\": bool,\n                \"scrollable\": bool,\n                \"resource_id\": str,     # 资源 ID（精简，去包名前缀）\n            }\n        ],\n        \"scrollable_areas\": [           # 可滚动区域\n            {\"bounds\": [x1,y1,x2,y2], \"direction\": \"vertical\"/\"horizontal\"}\n        ],\n        \"element_count\": int,           # 交互元素总数\n        \"all_texts\": [str],             # 页面所有可见文本\n        \"screenshot_base64\": str | None,          # 仅 include_screenshot=True 时返回\n        \"screenshot_annotated_base64\": str | None # 仅 annotate_elements=True 时返回\n    }\n\nNotes / 特殊逻辑:\n    - 一次调用返回页面全部关键信息，避免 LLM 多次往返\n    - elements 按视觉位置排序（从上到下、从左到右）\n    - 使用 index 引用元素：如 \"点击元素 3\" → phone_tap_element(index=3)\n    - resource_id 自动去除包名前缀（如 com.example:id/btn → btn）\n    - 默认只返回可交互或有文本的元素，设置 include_invisible=True 返回全部\n    - annotate_elements=True 时自动截图并在图上标注每个元素的编号和边框（自动隐含 screenshot）\n",
+    "description": "获取当前页面完整状态快照（LLM 最优交互工具，支持跨页工作记忆 note）。\nGet complete page state snapshot in one call — optimized for LLM decision-making.\n\nParameters / 参数:\n    device_serial: 设备序列号，空则自动检测 / Device serial, auto-detect if empty\n    platform: \"android\" | \"harmony\" | \"auto\" / Platform type\n    include_invisible: 是否包含不可见元素，默认 False / Include invisible elements\n    include_screenshot: 是否返回 base64 截图，默认 False / Include base64 screenshot\n    annotate_elements: 是否返回元素标注截图，默认 False / Include annotated screenshot with element boxes and indices\n    focus: 可选聚焦关键词或正则，非空时对返回元素做语义投影压缩 / Optional focus query or regex for semantic projection\n    compress_screenshot: 是否对返回截图做缩放与 JPEG 压缩，默认 True / Compress screenshot as JPEG, default True\n    note: 可选跨步骤/跨 Tab 工作记忆备注（自动持久化并在后续调用返回 working_notes） / Optional working-memory note\n    clear_notes: 是否先清空该设备已保存的工作记忆备注，默认 False / Clear working-memory notes first\n\nReturns / 返回值:\n    dict: {\n        \"ok\": True,\n        \"activity\": {\"package\": str, \"activity\": str},\n        \"screen\": {\"width\": int, \"height\": int},\n        \"elements\": [\n            {\n                \"index\": int,           # 元素编号（用于 phone_tap_element）\n                \"type\": str,            # 元素类型 (button/input/text/toggle/image/...)\n                \"label\": str,           # 显示文本/描述\n                \"center\": [x, y],       # 中心坐标\n                \"bounds\": [x1,y1,x2,y2],# 边界坐标\n                \"clickable\": bool,\n                \"scrollable\": bool,\n                \"resource_id\": str,     # 资源 ID（精简，去包名前缀）\n            }\n        ],\n        \"scrollable_areas\": [           # 可滚动区域\n            {\"bounds\": [x1,y1,x2,y2], \"direction\": \"vertical\"/\"horizontal\"}\n        ],\n        \"element_count\": int,           # 交互元素总数\n        \"all_texts\": [str],             # 页面所有可见文本\n        \"screenshot_base64\": str | None,          # 仅 include_screenshot=True 时返回\n        \"screenshot_annotated_base64\": str | None # 仅 annotate_elements=True 时返回\n    }\n\nNotes / 特殊逻辑:\n    - 一次调用返回页面全部关键信息，避免 LLM 多次往返\n    - elements 按视觉位置排序（从上到下、从左到右）\n    - 使用 index 引用元素：如 \"点击元素 3\" → phone_tap_element(index=3)\n    - resource_id 自动去除包名前缀（如 com.example:id/btn → btn）\n    - 默认只返回可交互或有文本的元素，设置 include_invisible=True 返回全部\n    - annotate_elements=True 时自动截图并在图上标注每个元素的编号和边框（自动隐含 screenshot）\n",
     "inputSchema": {
       "properties": {
         "annotate_elements": {
           "default": false,
           "title": "Annotate Elements",
+          "type": "boolean"
+        },
+        "clear_notes": {
+          "default": false,
+          "title": "Clear Notes",
           "type": "boolean"
         },
         "compress_screenshot": {
@@ -765,6 +775,11 @@
           "default": false,
           "title": "Include Screenshot",
           "type": "boolean"
+        },
+        "note": {
+          "default": "",
+          "title": "Note",
+          "type": "string"
         },
         "platform": {
           "default": "auto",

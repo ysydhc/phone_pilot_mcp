@@ -118,6 +118,8 @@ def denormalize_box(
     screen_width: int,
     screen_height: int,
     scale: float = 1000.0,
+    *,
+    raw_pixels: bool = False,
 ) -> tuple[int, int, int, int, tuple[int, int]]:
     """Convert normalized bounding box to screen pixel coordinates.
 
@@ -153,8 +155,9 @@ def denormalize_box(
     else:
         raise ValueError(f"Box must be a list/tuple or dict, got {type(box).__name__}: {box}")
 
-    # Auto-detect scale if all values <= 1.05 and scale was set to 1000
-    if scale == 1000.0 and max(ymin, xmin, ymax, xmax) <= 1.05:
+    # Auto-detect unit [0..1] scale when scale==1000; honor explicit raw_pixels or scale <= 0
+    raw_pixel_mode = bool(raw_pixels or scale <= 0.0)
+    if not raw_pixel_mode and scale == 1000.0 and max(ymin, xmin, ymax, xmax) <= 1.05:
         scale = 1.0
 
     # Ensure min <= max
@@ -163,10 +166,16 @@ def denormalize_box(
     if xmin > xmax:
         xmin, xmax = xmax, xmin
 
-    x1 = max(0, min(screen_width - 1, int(round((xmin / scale) * screen_width))))
-    y1 = max(0, min(screen_height - 1, int(round((ymin / scale) * screen_height))))
-    x2 = max(0, min(screen_width - 1, int(round((xmax / scale) * screen_width))))
-    y2 = max(0, min(screen_height - 1, int(round((ymax / scale) * screen_height))))
+    if raw_pixel_mode:
+        x1 = max(0, min(screen_width - 1, int(round(xmin))))
+        y1 = max(0, min(screen_height - 1, int(round(ymin))))
+        x2 = max(0, min(screen_width - 1, int(round(xmax))))
+        y2 = max(0, min(screen_height - 1, int(round(ymax))))
+    else:
+        x1 = max(0, min(screen_width - 1, int(round((xmin / scale) * screen_width))))
+        y1 = max(0, min(screen_height - 1, int(round((ymin / scale) * screen_height))))
+        x2 = max(0, min(screen_width - 1, int(round((xmax / scale) * screen_width))))
+        y2 = max(0, min(screen_height - 1, int(round((ymax / scale) * screen_height))))
 
     # Ensure bounding box has minimal dimension
     if x1 >= x2:
@@ -229,6 +238,89 @@ def parse_vlm_grounding_response(raw_text: str) -> dict[str, Any] | None:
         except Exception:
             pass
 
+    # 5. Fallback: Freefall plain-text DSL (`note "..."` + `click <x> <y>`)
+    click_m = re.search(r"^\s*click\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\b", text, re.IGNORECASE | re.MULTILINE)
+    if click_m:
+        cx_f, cy_f = float(click_m.group(1)), float(click_m.group(2))
+        note_m = re.search(r'^\s*note\s+"([^"]*)"', text, re.IGNORECASE | re.MULTILINE)
+        note_txt = note_m.group(1).strip() if note_m else ""
+        pad = 12.0 if max(cx_f, cy_f) > 1.05 else 0.012
+        return {
+            "found": True,
+            "box": [max(0.0, cy_f - pad), max(0.0, cx_f - pad), cy_f + pad, cx_f + pad],
+            "confidence": 0.85,
+            "description": note_txt or "freefall_dsl_click",
+            "note": note_txt,
+        }
+
+    return None
+
+
+def solidify_point_to_semantic_locator(
+    nodes: Sequence[Any],
+    center: tuple[int, int],
+) -> dict[str, Any] | None:
+    """Bind a visual grounding coordinate ``(cx, cy)`` back to a unique 0-LLM UIA semantic locator if present."""
+    if not nodes or not center:
+        return None
+    cx, cy = int(center[0]), int(center[1])
+    rid_counts: dict[str, int] = {}
+    txt_counts: dict[str, int] = {}
+    desc_counts: dict[str, int] = {}
+    candidates: list[tuple[int, int, Any]] = []
+
+    for n in nodes:
+        if getattr(n, "enabled", True) is False:
+            continue
+        rid = str(getattr(n, "resource_id", "") or "").strip()
+        txt = str(getattr(n, "text", "") or "").strip()
+        desc = str(getattr(n, "content_desc", "") or "").strip()
+        if rid:
+            rid_counts[rid] = rid_counts.get(rid, 0) + 1
+        if txt:
+            txt_counts[txt] = txt_counts.get(txt, 0) + 1
+        if desc:
+            desc_counts[desc] = desc_counts.get(desc, 0) + 1
+
+        b = n.bounds_tuple() if callable(getattr(n, "bounds_tuple", None)) else None
+        if not b:
+            continue
+        x1, y1, x2, y2 = b
+        if x1 <= cx <= x2 and y1 <= cy <= y2:
+            area = max(1, (x2 - x1) * (y2 - y1))
+            click_prio = 0 if getattr(n, "clickable", False) else 1
+            candidates.append((click_prio, area, n))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    for _prio, _area, nd in candidates:
+        rid = str(getattr(nd, "resource_id", "") or "").strip()
+        txt = str(getattr(nd, "text", "") or "").strip()
+        desc = str(getattr(nd, "content_desc", "") or "").strip()
+        b = list(nd.bounds_tuple()) if callable(getattr(nd, "bounds_tuple", None)) and nd.bounds_tuple() else None
+        if rid and rid_counts.get(rid) == 1:
+            return {
+                "strategy": "resource_id",
+                "value": rid,
+                "bounds": b,
+                "zero_llm_replay": {"tool": "phone_find_element", "resource_id": rid},
+            }
+        if txt and txt_counts.get(txt) == 1:
+            return {
+                "strategy": "text",
+                "value": txt,
+                "bounds": b,
+                "zero_llm_replay": {"tool": "phone_tap_text", "text": txt, "match_mode": "exact"},
+            }
+        if desc and desc_counts.get(desc) == 1:
+            return {
+                "strategy": "content_desc",
+                "value": desc,
+                "bounds": b,
+                "zero_llm_replay": {"tool": "phone_tap_text", "text": desc, "match_mode": "exact"},
+            }
     return None
 
 
@@ -444,6 +536,13 @@ class VisionGroundingClient:
             "model": self.config.model,
             "messages": [
                 {
+                    "role": "system",
+                    "content": (
+                        "Always use 0..1000 normalized grid coordinates (norm1000: top-left is 0,0 and "
+                        "bottom-right is 1000,1000). Never output raw screen pixel coordinates."
+                    ),
+                },
+                {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": prompt},
@@ -609,6 +708,13 @@ class VisionGroundingClient:
         payload = {
             "model": self.config.model,
             "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Always use 0..1000 normalized grid coordinates (norm1000: top-left is 0,0 and "
+                        "bottom-right is 1000,1000). Never output raw screen pixel coordinates."
+                    ),
+                },
                 {
                     "role": "user",
                     "content": [

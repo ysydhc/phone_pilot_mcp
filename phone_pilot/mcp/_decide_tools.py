@@ -96,6 +96,9 @@ def format_compact_state_text(page_state: dict[str, Any], *, limit: int = 40) ->
         parts.append(f"app={act.get('package', '')}/{act.get('activity', '')}")
     elif isinstance(act, str) and act.strip():
         parts.append(f"app={act.strip()}")
+    w_notes = page_state.get("working_notes")
+    if isinstance(w_notes, list) and w_notes:
+        parts.append("notes=" + " | ".join(clean_ui_text(str(n), max_chars=60) for n in w_notes[-6:]))
 
     for el in (page_state.get("elements") or [])[:limit]:
         if not isinstance(el, dict):

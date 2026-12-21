@@ -534,3 +534,59 @@ def test_round6_admob_interstitial_detection_and_popup_guard_corner_or_back_dism
     assert res["popup_type"] == "ad_interstitial"
     assert res["detect_method"] == "ad_activity_close"
     drv.input.tap.assert_called_once_with(1005, 135)
+
+
+def test_round8_working_notes_raw_pixel_denorm_norm1000_swipe_and_vision_solidify() -> None:
+    from phone_pilot.extensions.vision.grounding import (
+        denormalize_box,
+        parse_vlm_grounding_response,
+        solidify_point_to_semantic_locator,
+    )
+    from phone_pilot.mcp._decide_tools import format_compact_state_text
+    from phone_pilot.mcp._input_tools import phone_long_press, phone_swipe
+    from phone_pilot.mcp._state import append_working_note, clear_working_notes, get_working_notes
+
+    # 1. Per-device cross-tab working memory scratchpad (`working_notes`)
+    clear_working_notes("emu-notes")
+    assert get_working_notes("emu-notes") == []
+    append_working_note("emu-notes", "Tab1: Model=SamplePhone")
+    notes_after = append_working_note("emu-notes", "Tab2: Android=14")
+    assert notes_after == ["Tab1: Model=SamplePhone", "Tab2: Android=14"]
+    st_txt = format_compact_state_text({"activity": {"package": "pkg", "activity": ".Main"}, "working_notes": notes_after, "elements": []})
+    assert "notes=Tab1: Model=SamplePhone | Tab2: Android=14" in st_txt
+    clear_working_notes("emu-notes")
+
+    # 2. Explicit raw_pixels=True vs norm1000 + Freefall DSL parser
+    x1, y1, x2, y2, center = denormalize_box([1600, 300, 1720, 780], 1080, 2400, raw_pixels=True)
+    assert (x1, y1, x2, y2) == (300, 1600, 780, 1720)
+    assert center == (540, 1660)
+
+    dsl_parsed = parse_vlm_grounding_response('note "Model=SamplePhone"\nclick 500 250')
+    assert dsl_parsed is not None and dsl_parsed["found"] is True
+    assert dsl_parsed["note"] == "Model=SamplePhone"
+    _, _, _, _, dsl_c = denormalize_box(dsl_parsed["box"], 1080, 2400, scale=1000.0)
+    assert dsl_c == (540, 600)
+
+    # 3. norm1000 support in phone_swipe & phone_long_press
+    in_drv = mock.MagicMock()
+    in_drv.screen.get_screen_size.return_value = (1080, 2400)
+    in_drv.input.swipe.return_value = {"ok": True}
+    in_drv.input.long_press.return_value = {"ok": True}
+    with (
+        mock.patch("phone_pilot.mcp._input_tools._with_device", side_effect=lambda fn, s, p: fn(s, p)),
+        mock.patch("phone_pilot.mcp._input_tools.get_driver", return_value=in_drv),
+    ):
+        sw_res = asyncio.run(phone_swipe("emu-s", 500, 750, 500, 250, platform="android", coord_space="norm1000"))
+        lp_res = asyncio.run(phone_long_press("emu-s", 500, 500, platform="android", coord_space="norm1000"))
+    assert sw_res["ok"] is True and (sw_res["x1"], sw_res["y1"], sw_res["x2"], sw_res["y2"]) == (540, 1800, 540, 600)
+    assert lp_res["ok"] is True and (lp_res["x"], lp_res["y"]) == (540, 1200)
+
+    # 4. Vision-to-0-LLM semantic locator solidification
+    uia_nodes = [
+        UINode(text="", bounds="[0,0][1080,2400]", clickable=False, class_name="android.widget.FrameLayout"),
+        UINode(text="", content_desc="Rating", resource_id="chip_rating", bounds="[478,270][737,402]", clickable=True, class_name="android.view.View"),
+    ]
+    solid = solidify_point_to_semantic_locator(uia_nodes, (607, 336))
+    assert solid is not None
+    assert solid["strategy"] == "resource_id"
+    assert solid["value"] == "chip_rating"

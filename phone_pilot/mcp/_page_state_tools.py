@@ -680,8 +680,10 @@ async def phone_get_page_state(
     annotate_elements: bool = False,
     focus: str = "",
     compress_screenshot: bool = True,
+    note: str = "",
+    clear_notes: bool = False,
 ) -> dict:
-    """获取当前页面完整状态快照（LLM 最优交互工具）。
+    """获取当前页面完整状态快照（LLM 最优交互工具，支持跨页工作记忆 note）。
     Get complete page state snapshot in one call — optimized for LLM decision-making.
 
     Parameters / 参数:
@@ -692,6 +694,8 @@ async def phone_get_page_state(
         annotate_elements: 是否返回元素标注截图，默认 False / Include annotated screenshot with element boxes and indices
         focus: 可选聚焦关键词或正则，非空时对返回元素做语义投影压缩 / Optional focus query or regex for semantic projection
         compress_screenshot: 是否对返回截图做缩放与 JPEG 压缩，默认 True / Compress screenshot as JPEG, default True
+        note: 可选跨步骤/跨 Tab 工作记忆备注（自动持久化并在后续调用返回 working_notes） / Optional working-memory note
+        clear_notes: 是否先清空该设备已保存的工作记忆备注，默认 False / Clear working-memory notes first
 
     Returns / 返回值:
         dict: {
@@ -902,6 +906,20 @@ async def phone_get_page_state(
         if ui_not_idle:
             diag_notes.append("UIAutomator reported ui_not_idle on dynamic UI; degraded automatically to screenshot OCR fast-path.")
 
+        from phone_pilot.mcp._state import (
+            append_working_note,
+            clear_working_notes,
+            get_working_notes,
+        )
+
+        if clear_notes:
+            clear_working_notes(serial)
+        working_notes = (
+            append_working_note(serial, note)
+            if (note and note.strip())
+            else get_working_notes(serial)
+        )
+
         pkg_name = activity_info.get("package") if isinstance(activity_info, dict) else None
         result: dict[str, Any] = {
             "ok": True,
@@ -914,6 +932,7 @@ async def phone_get_page_state(
             "is_black_frame": is_black_frame,
             "is_ad_interstitial": is_ad_interstitial,
             "ui_source": ui_source,
+            "working_notes": working_notes,
             "activity": activity_info,
             "screen": {"width": width, "height": height},
             "ime": ime_state,
@@ -943,6 +962,7 @@ async def phone_get_page_state(
             projected["is_black_frame"] = is_black_frame
             projected["is_ad_interstitial"] = is_ad_interstitial
             projected["ui_source"] = ui_source
+            projected["working_notes"] = working_notes
             if ui_not_idle:
                 projected["ui_not_idle"] = True
             if diag_notes:

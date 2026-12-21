@@ -49,3 +49,35 @@ def clear_mock_handle() -> None:
     """Clear the mock handle (thread-safe)."""
     with _state_lock:
         _mock_handle.clear()
+
+
+# Per-device working-memory scratchpad across multi-tab / multi-app exploration turns
+_working_notes: dict[str, list[str]] = {}
+
+
+def append_working_note(serial: str, note: str, *, max_notes: int = 24) -> list[str]:
+    """Append a non-empty working-memory note for ``serial`` and return current notes."""
+    key = (serial or "_default").strip() or "_default"
+    cleaned = (note or "").strip()
+    with _state_lock:
+        notes = list(_working_notes.get(key) or [])
+        if cleaned and (not notes or notes[-1] != cleaned):
+            notes.append(cleaned)
+            if len(notes) > max_notes:
+                notes = notes[-max_notes:]
+            _working_notes[key] = notes
+        return list(notes)
+
+
+def get_working_notes(serial: str) -> list[str]:
+    """Return persisted working-memory notes for ``serial`` (thread-safe)."""
+    key = (serial or "_default").strip() or "_default"
+    with _state_lock:
+        return list(_working_notes.get(key) or [])
+
+
+def clear_working_notes(serial: str) -> None:
+    """Clear persisted working-memory notes for ``serial`` (thread-safe)."""
+    key = (serial or "_default").strip() or "_default"
+    with _state_lock:
+        _working_notes.pop(key, None)

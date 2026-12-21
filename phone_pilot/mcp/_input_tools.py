@@ -311,28 +311,54 @@ async def phone_swipe(
     y2: int,
     platform: str = "auto",
     duration_ms: int = 300,
+    coord_space: str = "pixels",
 ) -> dict:
-    """从 (x1, y1) 滑动到 (x2, y2)。
-    Swipe from start coordinates to end coordinates.
+    """从 (x1, y1) 滑动到 (x2, y2)（支持像素或 0..1000 归一化坐标）。
+    Swipe from start coordinates to end coordinates (supports pixels or norm1000).
 
     Parameters / 参数:
         device_serial: 设备序列号 / Device serial
-        x1, y1: 起始坐标（像素） / Start coordinates in pixels
-        x2, y2: 结束坐标（像素） / End coordinates in pixels
+        x1, y1: 起始坐标（pixels 或 norm1000） / Start coordinates
+        x2, y2: 结束坐标（pixels 或 norm1000） / End coordinates
         platform: 平台类型 / Platform type
         duration_ms: 滑动持续时间（毫秒），默认 300 / Swipe duration ms, default 300
+        coord_space: 坐标空间："pixels"（默认）| "norm1000"（0..1000 归一化网格）/ Coordinate space
 
     Returns / 返回值:
         dict: {"ok": True, "x1", "y1", "x2", "y2", "platform"} 或 {"ok": False, "error": str}
     """
+    space = (coord_space or "pixels").strip().lower()
+    if space not in ("pixels", "norm1000"):
+        return {
+            "ok": False,
+            "error": f"invalid coord_space: {coord_space!r} (expected 'pixels' or 'norm1000')",
+        }
     if any(v < 0 for v in (x1, y1, x2, y2)):
         return {
             "ok": False,
             "error": f"invalid coordinates: ({x1},{y1})->({x2},{y2}) (must be >= 0)",
         }
+    if space == "norm1000" and any(v > 1000 for v in (x1, y1, x2, y2)):
+        return {
+            "ok": False,
+            "error": f"invalid norm1000 coordinates: ({x1},{y1})->({x2},{y2}) (must be in 0..1000)",
+        }
 
     def _do(s, p):
-        return get_driver(s, p).input.swipe(x1, y1, x2, y2, duration_ms=duration_ms)
+        drv = get_driver(s, p)
+        sx1, sy1, sx2, sy2 = int(x1), int(y1), int(x2), int(y2)
+        if space == "norm1000":
+            w, h = drv.screen.get_screen_size()
+            if w <= 0 or h <= 0:
+                return {"ok": False, "error": "failed_to_get_screen_size"}
+            sx1 = max(0, min(int(w) - 1, int(min(999, sx1) / 1000.0 * int(w)) if sx1 < 1000 else int(w) - 1))
+            sy1 = max(0, min(int(h) - 1, int(min(999, sy1) / 1000.0 * int(h)) if sy1 < 1000 else int(h) - 1))
+            sx2 = max(0, min(int(w) - 1, int(min(999, sx2) / 1000.0 * int(w)) if sx2 < 1000 else int(w) - 1))
+            sy2 = max(0, min(int(h) - 1, int(min(999, sy2) / 1000.0 * int(h)) if sy2 < 1000 else int(h) - 1))
+        res = drv.input.swipe(sx1, sy1, sx2, sy2, duration_ms=duration_ms)
+        res["x1"], res["y1"], res["x2"], res["y2"] = sx1, sy1, sx2, sy2
+        res["coord_space"] = space
+        return res
 
     return await asyncio.to_thread(_with_device, _do, device_serial, platform)
 
@@ -344,27 +370,51 @@ async def phone_long_press(
     y: int,
     platform: str = "auto",
     duration_ms: int = 500,
+    coord_space: str = "pixels",
 ) -> dict:
-    """在指定坐标长按。
-    Long press at coordinates.
+    """在指定坐标长按（支持像素或 0..1000 归一化坐标）。
+    Long press at coordinates (supports pixels or norm1000).
 
     Parameters / 参数:
         device_serial: 设备序列号 / Device serial
-        x, y: 坐标（像素） / Coordinates in pixels
+        x, y: 坐标（pixels 或 norm1000） / Coordinates
         platform: 平台类型 / Platform type
         duration_ms: 按压持续时间（毫秒），默认 500 / Press duration ms, default 500
+        coord_space: 坐标空间："pixels"（默认）| "norm1000"（0..1000 归一化网格）/ Coordinate space
 
     Returns / 返回值:
         dict: {"ok": True, "x", "y", "platform"} 或 {"ok": False, "error": str}
     """
+    space = (coord_space or "pixels").strip().lower()
+    if space not in ("pixels", "norm1000"):
+        return {
+            "ok": False,
+            "error": f"invalid coord_space: {coord_space!r} (expected 'pixels' or 'norm1000')",
+        }
     if x < 0 or y < 0:
         return {
             "ok": False,
             "error": f"invalid coordinates: x={x}, y={y} (must be >= 0)",
         }
+    if space == "norm1000" and (x > 1000 or y > 1000):
+        return {
+            "ok": False,
+            "error": f"invalid norm1000 coordinates: x={x}, y={y} (must be in 0..1000)",
+        }
 
     def _do(s, p):
-        return get_driver(s, p).input.long_press(x, y, duration_ms=duration_ms)
+        drv = get_driver(s, p)
+        lx, ly = int(x), int(y)
+        if space == "norm1000":
+            w, h = drv.screen.get_screen_size()
+            if w <= 0 or h <= 0:
+                return {"ok": False, "error": "failed_to_get_screen_size"}
+            lx = max(0, min(int(w) - 1, int(min(999, lx) / 1000.0 * int(w)) if lx < 1000 else int(w) - 1))
+            ly = max(0, min(int(h) - 1, int(min(999, ly) / 1000.0 * int(h)) if ly < 1000 else int(h) - 1))
+        res = drv.input.long_press(lx, ly, duration_ms=duration_ms)
+        res["x"], res["y"] = lx, ly
+        res["coord_space"] = space
+        return res
 
     return await asyncio.to_thread(_with_device, _do, device_serial, platform)
 

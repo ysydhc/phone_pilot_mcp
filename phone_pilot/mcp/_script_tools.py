@@ -513,6 +513,8 @@ def _phone_vision_find_sync(
                     res["ime"] = meta["ime"]
                 if "cache_hit" in meta:
                     res["cache_hit"] = bool(meta["cache_hit"])
+                if meta.get("solidified_locator") is not None:
+                    res["solidified_locator"] = meta["solidified_locator"]
             eff_action = (action or "").strip().lower()
             if not eff_action and tap:
                 eff_action = "tap"

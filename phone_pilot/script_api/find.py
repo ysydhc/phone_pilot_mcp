@@ -872,7 +872,7 @@ def find_vision(
     if result.roi is not None:
         locator["roi"] = list(result.roi)
 
-    meta = {
+    meta: dict[str, Any] = {
         "normalized_box": result.normalized_box,
         "confidence": result.confidence,
         "grounding_reason": result.reason,
@@ -882,6 +882,20 @@ def find_vision(
         meta["roi"] = list(result.roi)
     if ime_state is not None:
         meta["ime"] = ime_state
+
+    # Attempt automatic solidification of slow VLM visual coordinate into a 0-LLM UIA semantic locator!
+    if result.center is not None:
+        try:
+            from phone_pilot.extensions.vision.grounding import solidify_point_to_semantic_locator
+
+            dump_fn = getattr(getattr(ctx.driver, "ui", None), "dump_ui_nodes", None)
+            if callable(dump_fn):
+                solid = solidify_point_to_semantic_locator(dump_fn() or [], result.center)
+                if solid is not None:
+                    meta["solidified_locator"] = solid
+                    locator["solidified_locator"] = solid
+        except Exception:
+            pass
 
     elem = _ui_element_from_box(
         ctx,
