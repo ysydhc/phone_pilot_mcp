@@ -280,6 +280,10 @@ _DEFERRED_SERVER_SYMBOLS: dict[str, str] = {
     "format_compact_state_text": "phone_pilot.mcp._decide_tools",
     "run_phone_decide": "phone_pilot.mcp._decide_tools",
     "validate_decision_item": "phone_pilot.mcp._decide_tools",
+    # _explore_stream_tools
+    "phone_detect_icons": "phone_pilot.mcp._explore_stream_tools",
+    "phone_smart_wait": "phone_pilot.mcp._explore_stream_tools",
+    "phone_stream_explore": "phone_pilot.mcp._explore_stream_tools",
 }
 
 if not is_layered_mode() or _is_eager_imports_enabled():

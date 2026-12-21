@@ -15,8 +15,16 @@ HOScrcpy's ``AutoDiscardQueue(2)``:
 
 from __future__ import annotations
 
+import atexit
 import collections
 import io
+import os
+import random
+import re
+import shutil
+import socket
+import struct
+import subprocess
 import threading
 import time
 import urllib.request
@@ -301,7 +309,449 @@ class MJPEGStreamPoller:
 
 
 _DEVICE_RINGS: dict[str, FrameRing] = {}
+_SCRCPY_POLLERS: dict[str, "ScrcpyFramePoller"] = {}
 _RINGS_LOCK = threading.Lock()
+
+
+def discover_scrcpy_server_jar() -> tuple[str, str] | None:
+    """Locate local ``scrcpy-server`` binary/JAR and matching server version string.
+
+    Returns ``(jar_path, version_str)`` or ``None`` if unavailable.
+    """
+    candidates: list[str] = []
+    env_jar = os.environ.get("PHONE_PILOT_SCRCPY_SERVER", "").strip()
+    if env_jar:
+        candidates.append(env_jar)
+
+    scrcpy_bin = shutil.which("scrcpy")
+    if scrcpy_bin:
+        real_bin = os.path.realpath(scrcpy_bin)
+        prefix_dir = os.path.dirname(os.path.dirname(real_bin))
+        candidates.append(os.path.join(prefix_dir, "share", "scrcpy", "scrcpy-server"))
+
+    candidates.extend(
+        [
+            "/opt/homebrew/share/scrcpy/scrcpy-server",
+            "/usr/local/share/scrcpy/scrcpy-server",
+            "/usr/share/scrcpy/scrcpy-server",
+        ]
+    )
+
+    jar_path = next((p for p in candidates if p and os.path.isfile(p)), "")
+    if not jar_path:
+        return None
+
+    version_str = os.environ.get("PHONE_PILOT_SCRCPY_VERSION", "").strip()
+    if not version_str and scrcpy_bin:
+        try:
+            proc = subprocess.run(
+                [scrcpy_bin, "--version"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                stdin=subprocess.DEVNULL,
+            )
+            m = re.search(r"scrcpy\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)", proc.stdout or "")
+            if m:
+                version_str = m.group(1)
+        except Exception:
+            pass
+    return (jar_path, version_str or "3.1")
+
+
+class ScrcpyFramePoller:
+    """Zero-control read-only Android ``scrcpy-server`` -> ``ffmpeg`` -> ``FrameRing`` stream.
+
+    Streams Display 0 via ``control=false audio=false`` (never triggers OEM input-security
+    popups) at up to ``max_fps`` into the bounded in-memory ``FrameRing``, reducing frame
+    delta observation latency from ~500ms USB ``screencap`` pulls to ~20-35ms.
+    """
+
+    REMOTE_JAR_PATH = "/data/local/tmp/pp-scrcpy-server.jar"
+
+    def __init__(
+        self,
+        device_serial: str,
+        ring: FrameRing,
+        *,
+        max_size: int = 1080,
+        max_fps: int = 15,
+        adb_bin: str = "",
+        ffmpeg_bin: str = "",
+        server_jar: str = "",
+        server_version: str = "",
+    ) -> None:
+        self.device_serial = device_serial
+        self.ring = ring
+        self.max_size = max(360, int(max_size))
+        self.max_fps = max(1, min(60, int(max_fps)))
+        self._adb_bin = adb_bin or shutil.which("adb") or "adb"
+        self._ffmpeg_bin = ffmpeg_bin or shutil.which("ffmpeg") or ""
+        if server_jar:
+            self._server_jar = server_jar
+            self._server_ver = server_version or "3.1"
+        else:
+            disc = discover_scrcpy_server_jar()
+            self._server_jar = disc[0] if disc else ""
+            self._server_ver = server_version or (disc[1] if disc else "3.1")
+
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._srv_proc: subprocess.Popen[bytes] | None = None
+        self._ff_proc: subprocess.Popen[bytes] | None = None
+        self._sock: socket.socket | None = None
+        self._local_port: int = 0
+        self.frames_received: int = 0
+        self.last_error: str = ""
+
+    def _adb_cmd(self, *args: str) -> list[str]:
+        base = [self._adb_bin]
+        if self.device_serial:
+            base.extend(["-s", self.device_serial])
+        base.extend(args)
+        return base
+
+    def is_alive(self) -> bool:
+        return bool(
+            self._thread is not None
+            and self._thread.is_alive()
+            and not self._stop_event.is_set()
+        )
+
+    def start(self, *, wait_first_frame_s: float = 1.2) -> bool:
+        """Push JAR if needed, launch read-only H.264 stream, and start reader daemon."""
+        if self.is_alive():
+            return True
+        if not self._server_jar or not os.path.isfile(self._server_jar) or not self._ffmpeg_bin:
+            self.last_error = "scrcpy_or_ffmpeg_missing"
+            return False
+
+        self._stop_event.clear()
+        scid = f"{random.randint(1, 0x7FFFFFFF):08x}"
+        try:
+            push_res = subprocess.run(
+                self._adb_cmd("push", self._server_jar, self.REMOTE_JAR_PATH),
+                check=False,
+                capture_output=True,
+                timeout=5.0,
+                stdin=subprocess.DEVNULL,
+            )
+            if push_res.returncode != 0:
+                self.last_error = "adb_push_failed"
+                return False
+
+            fwd_res = subprocess.run(
+                self._adb_cmd("forward", "tcp:0", f"localabstract:scrcpy_{scid}"),
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                stdin=subprocess.DEVNULL,
+            )
+            if fwd_res.returncode != 0 or not (fwd_res.stdout or "").strip().isdigit():
+                self.last_error = "adb_forward_failed"
+                return False
+            self._local_port = int(fwd_res.stdout.strip())
+
+            server_cmd = (
+                f"CLASSPATH={self.REMOTE_JAR_PATH} app_process / com.genymobile.scrcpy.Server "
+                f"{self._server_ver} scid={scid} log_level=error tunnel_forward=true "
+                f"video=true audio=false control=false cleanup=false "
+                f"max_size={self.max_size} max_fps={self.max_fps} "
+                f"send_dummy_byte=true send_device_meta=false send_stream_meta=false send_frame_meta=true "
+                f"video_codec_options=profile:int=1,i-frame-interval:int=0,repeat-previous-frame-after:long=50000"
+            )
+            self._srv_proc = subprocess.Popen(
+                self._adb_cmd("shell", server_cmd),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+
+            connected_sock: socket.socket | None = None
+            for _ in range(30):
+                if self._srv_proc.poll() is not None:
+                    break
+                time.sleep(0.04)
+                cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                cand.settimeout(0.8)
+                try:
+                    cand.connect(("127.0.0.1", self._local_port))
+                    dummy = cand.recv(1)
+                    if dummy:
+                        cand.settimeout(None)
+                        connected_sock = cand
+                        break
+                except Exception:
+                    pass
+                try:
+                    cand.close()
+                except Exception:
+                    pass
+
+            if connected_sock is None:
+                self.last_error = "scrcpy_socket_connect_failed"
+                self.stop()
+                return False
+
+            self._sock = connected_sock
+            self._ff_proc = subprocess.Popen(
+                [
+                    self._ffmpeg_bin,
+                    "-loglevel",
+                    "error",
+                    "-probesize",
+                    "32",
+                    "-analyzeduration",
+                    "0",
+                    "-fpsprobesize",
+                    "0",
+                    "-fflags",
+                    "nobuffer",
+                    "-flags",
+                    "low_delay",
+                    "-threads",
+                    "1",
+                    "-f",
+                    "h264",
+                    "-i",
+                    "pipe:0",
+                    "-fps_mode",
+                    "passthrough",
+                    "-f",
+                    "image2pipe",
+                    "-flush_packets",
+                    "1",
+                    "-vcodec",
+                    "mjpeg",
+                    "-q:v",
+                    "5",
+                    "pipe:1",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            before_seq = self.ring.latest().seq if self.ring.latest() is not None else 0
+            self._pump_thread = threading.Thread(
+                target=self._socket_pump_loop,
+                name=f"pp-scrcpy-pump-{self.device_serial or 'default'}",
+                daemon=True,
+            )
+            self._pump_thread.start()
+            self._thread = threading.Thread(
+                target=self._reader_loop,
+                name=f"pp-scrcpy-ring-{self.device_serial or 'default'}",
+                daemon=True,
+            )
+            self._thread.start()
+
+            if wait_first_frame_s > 0:
+                deadline = time.monotonic() + float(wait_first_frame_s)
+                while time.monotonic() < deadline:
+                    cur = self.ring.latest()
+                    if cur is not None and cur.seq > before_seq:
+                        return True
+                    if not self.is_alive():
+                        break
+                    time.sleep(0.015)
+                self.last_error = "first_frame_timeout_or_display_off"
+                self.stop()
+                return False
+            return self.is_alive()
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.stop()
+            return False
+
+    @staticmethod
+    def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _socket_pump_loop(self) -> None:
+        sock = self._sock
+        ff = self._ff_proc
+        ff_in = ff.stdin if ff is not None else None
+        if sock is None or ff_in is None:
+            return
+        # H.264 Access Unit Delimiter NAL (type 9) flushes the just-completed AU immediately
+        # inside libavcodec/h264_parser even when the phone display is 100% static!
+        aud_nal = b"\x00\x00\x00\x01\x09\xf0"
+        last_config = b""
+        try:
+            while not self._stop_event.is_set():
+                hdr = self._recv_exact(sock, 12)
+                if not hdr:
+                    break
+                pts_flags, pkt_size = struct.unpack(">QI", hdr)
+                if pkt_size <= 0 or pkt_size > 16 * 1024 * 1024:
+                    break
+                payload = self._recv_exact(sock, pkt_size)
+                if not payload:
+                    break
+                is_config = bool(pts_flags & ((1 << 63) | (1 << 62)))
+                if is_config:
+                    last_config = payload
+                    ff_in.write(payload)
+                else:
+                    if last_config:
+                        ff_in.write(last_config)
+                    ff_in.write(payload)
+                    ff_in.write(aud_nal)
+                ff_in.flush()
+        except Exception:
+            pass
+        finally:
+            try:
+                ff_in.close()
+            except Exception:
+                pass
+
+    def _reader_loop(self) -> None:
+        buf = bytearray()
+        ff = self._ff_proc
+        out = ff.stdout if ff is not None else None
+        if out is None:
+            return
+        try:
+            fileno_fn = getattr(out, "fileno", None)
+            raw_fd: int | None = None
+            if callable(fileno_fn):
+                try:
+                    raw_fd = int(fileno_fn())
+                except Exception:
+                    raw_fd = None
+
+            while not self._stop_event.is_set():
+                # Use raw POSIX os.read() when available so Python BufferedReader never blocks
+                # waiting to fill 16KB after the final EOI (\xff\xd9) bytes of a static frame!
+                chunk = os.read(raw_fd, 65536) if raw_fd is not None else out.read(16384)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    soi = buf.find(b"\xff\xd8")
+                    if soi < 0:
+                        if len(buf) > 2:
+                            del buf[:-2]
+                        break
+                    eoi = buf.find(b"\xff\xd9", soi + 2)
+                    if eoi < 0:
+                        if soi > 0:
+                            del buf[:soi]
+                        break
+                    jpeg_bytes = bytes(buf[soi : eoi + 2])
+                    del buf[: eoi + 2]
+                    self.frames_received += 1
+                    self.ring.push(jpeg_bytes, captured_mono=time.monotonic())
+        except Exception as exc:
+            self.last_error = str(exc)
+
+    def stop(self, timeout_s: float = 1.0) -> None:
+        self._stop_event.set()
+        for proc in (self._ff_proc, self._srv_proc):
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._ff_proc = None
+        self._srv_proc = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+        if self._local_port > 0:
+            try:
+                subprocess.run(
+                    self._adb_cmd("forward", "--remove", f"tcp:{self._local_port}"),
+                    check=False,
+                    capture_output=True,
+                    timeout=2.0,
+                    stdin=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+            self._local_port = 0
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=timeout_s)
+        self._thread = None
+
+
+def ensure_android_frame_stream(
+    device_serial: str,
+    *,
+    max_fps: int = 15,
+    max_size: int = 1080,
+    wait_first_frame_s: float = 1.0,
+) -> ScrcpyFramePoller | None:
+    """Start or reuse a persistent read-only ``ScrcpyFramePoller`` for ``device_serial``."""
+    if os.environ.get("PHONE_PILOT_ANDROID_FRAME_RING", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    key = (device_serial or "").strip()
+    if not key:
+        return None
+    ring = get_device_frame_ring(key)
+    with _RINGS_LOCK:
+        existing = _SCRCPY_POLLERS.get(key)
+        if existing is not None and existing.is_alive():
+            return existing
+        poller = ScrcpyFramePoller(key, ring, max_size=max_size, max_fps=max_fps)
+        _SCRCPY_POLLERS[key] = poller
+    if poller.start(wait_first_frame_s=wait_first_frame_s):
+        return poller
+    with _RINGS_LOCK:
+        if _SCRCPY_POLLERS.get(key) is poller:
+            _SCRCPY_POLLERS.pop(key, None)
+    return None
+
+
+def stop_android_frame_stream(device_serial: str | None = None) -> None:
+    """Stop active ``ScrcpyFramePoller`` instance(s) and release forwarded ports."""
+    with _RINGS_LOCK:
+        if device_serial is None:
+            pollers = list(_SCRCPY_POLLERS.values())
+            _SCRCPY_POLLERS.clear()
+        else:
+            p = _SCRCPY_POLLERS.pop((device_serial or "").strip(), None)
+            pollers = [p] if p is not None else []
+    for p in pollers:
+        p.stop()
+
+
+def get_fresh_ring_frame_bytes(
+    device_serial: str,
+    *,
+    max_age_s: float = 0.35,
+    as_png: bool = False,
+) -> bytes | None:
+    """Return latest in-memory frame from ``FrameRing`` in <1ms if younger than ``max_age_s``."""
+    key = (device_serial or "default").strip() or "default"
+    ring = get_device_frame_ring(key)
+    sample = ring.latest()
+    if sample is None or (time.monotonic() - sample.captured_mono) > max_age_s:
+        return None
+    raw = sample.image_bytes
+    if not as_png or raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return raw
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw)) as im:
+        out = io.BytesIO()
+        im.save(out, format="PNG")
+        return out.getvalue()
+
+
+atexit.register(stop_android_frame_stream)
 
 
 def get_device_frame_ring(device_key: str, *, capacity: int = 2) -> FrameRing:
@@ -322,20 +772,32 @@ def wait_for_frame_delta(
     timeout_s: float = 3.0,
     min_delta: float = DEFAULT_DELTA_THRESHOLD,
     poll_interval_s: float = 0.06,
+    prefer_stream: bool = False,
 ) -> dict[str, Any]:
     """Script-API helper: wait for a post-action visual frame delta instead of fixed ``sleep()``.
 
-    Automatically seeds a baseline frame into the device's ``FrameRing`` if empty,
-    then waits for a frame captured strictly after ``after_mono`` whose 96x60
-    grayscale delta >= ``min_delta``.
+    Automatically uses an active ``ScrcpyFramePoller`` / ``MJPEGStreamPoller`` when running
+    (sub-35ms wakeup via condition variable), falling back to discrete ``driver.screen.screenshot()``
+    polling otherwise.
     """
     driver = getattr(ctx_or_driver, "driver", ctx_or_driver)
     serial = str(
         getattr(ctx_or_driver, "device_serial", "")
         or getattr(driver, "device_serial", "")
+        or getattr(driver, "_device_serial", "")
         or "default"
     )
+    plat = str(getattr(driver, "platform", "") or "").lower()
     ring = get_device_frame_ring(serial)
+
+    stream_live = False
+    with _RINGS_LOCK:
+        poller = _SCRCPY_POLLERS.get(serial)
+        if poller is not None and poller.is_alive():
+            stream_live = True
+    if not stream_live and prefer_stream and serial != "default" and plat in ("", "android") and not callable(ctx_or_driver):
+        started = ensure_android_frame_stream(serial, wait_first_frame_s=0.8)
+        stream_live = bool(started is not None and started.is_alive())
 
     def _grab() -> bytes | None:
         scr = getattr(driver, "screen", None)
@@ -345,7 +807,7 @@ def wait_for_frame_delta(
             return ctx_or_driver()
         return None
 
-    if ring.latest() is None:
+    if ring.latest() is None and not stream_live:
         first = _grab()
         if first:
             ring.push(first, captured_mono=time.monotonic() - 0.001, force=True)
@@ -356,7 +818,7 @@ def wait_for_frame_delta(
         ref_t,
         timeout_s=timeout_s,
         min_delta=min_delta,
-        poll_fn=_grab,
+        poll_fn=None if stream_live else _grab,
         poll_interval_s=poll_interval_s,
     )
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
@@ -364,12 +826,14 @@ def wait_for_frame_delta(
         return {
             "ok": False,
             "changed": False,
+            "via": "scrcpy_ring" if stream_live else "discrete_poll",
             "elapsed_ms": elapsed_ms,
             "reason": "timeout_no_frame_delta",
         }
     return {
         "ok": True,
         "changed": True,
+        "via": "scrcpy_ring" if stream_live else "discrete_poll",
         "seq": sample.seq,
         "delta_score": sample.delta_score,
         "changed_bbox": list(sample.changed_bbox) if sample.changed_bbox else None,

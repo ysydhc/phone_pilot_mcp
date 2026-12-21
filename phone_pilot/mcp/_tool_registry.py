@@ -91,6 +91,9 @@ EXTENDED_CATEGORIES: dict[str, list[str]] = {
         "phone_get_focused_state",
         "phone_navigate_to",
         "phone_decide",
+        "phone_detect_icons",
+        "phone_smart_wait",
+        "phone_stream_explore",
     ],
     "app": [
         "phone_clear_data",
@@ -196,6 +199,7 @@ DEFERRED_EXTENDED_MODULES: tuple[str, ...] = (
     "phone_pilot.mcp._mock_tools",
     "phone_pilot.mcp._evolution_tools",
     "phone_pilot.mcp._decide_tools",
+    "phone_pilot.mcp._explore_stream_tools",
 )
 
 CATEGORY_DEFERRED_MODULES: dict[str, tuple[str, ...]] = {
@@ -206,6 +210,7 @@ CATEGORY_DEFERRED_MODULES: dict[str, tuple[str, ...]] = {
         "phone_pilot.mcp._image_tools",
         "phone_pilot.mcp._evolution_tools",
         "phone_pilot.mcp._decide_tools",
+        "phone_pilot.mcp._explore_stream_tools",
     ),
     "app": (),
     "recording": (

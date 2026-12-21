@@ -21,9 +21,10 @@ Three-stage 0-LLM noise filter:
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 BBox = tuple[int, int, int, int]  # (x1, y1, x2, y2)
 
@@ -225,3 +226,179 @@ class ReplanWatch:
             known_areas_count=len(self._changing_areas),
             skipped_total=self.replans_skipped,
         )
+
+
+class BackgroundReplanMonitor:
+    """Mid-action / mid-wait background dirty-region watcher backed by ``FrameRing`` + ``ReplanWatch``.
+
+    Watches incoming frames while the caller waits (e.g. rewarded video countdown, page load,
+    long press). Continuously playing video rectangles are learned into ``watch.changing_areas``
+    and ignored in 0ms, whereas an unexpected popup/modal/close-icon appearing in a static
+    region immediately sets ``interrupted_event`` and records ``trigger_signal``.
+    """
+
+    def __init__(
+        self,
+        ring: Any,
+        *,
+        watch: ReplanWatch | None = None,
+        poll_fn: Callable[[], bytes | None] | None = None,
+        poll_interval_s: float = 0.08,
+        on_interrupt: Callable[[ReplanSignal], None] | None = None,
+        stop_on_first_novel: bool = True,
+        warmup_learn_frames: int = 1,
+    ) -> None:
+        self.ring = ring
+        self.watch = watch or ReplanWatch(cooldown_s=0.35, min_area_ratio=0.02)
+        self.poll_fn = poll_fn
+        self.poll_interval_s = max(0.02, float(poll_interval_s))
+        self.on_interrupt = on_interrupt
+        self.stop_on_first_novel = bool(stop_on_first_novel)
+        self.warmup_learn_frames = max(0, int(warmup_learn_frames))
+        self.interrupted_event = threading.Event()
+        self.trigger_signal: ReplanSignal | None = None
+        self.frames_inspected: int = 0
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._novel_seen: int = 0
+
+    def __enter__(self) -> "BackgroundReplanMonitor":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self.interrupted_event.clear()
+        self.trigger_signal = None
+        self._novel_seen = 0
+        self._thread = threading.Thread(target=self._run, name="pp-replan-monitor", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout_s: float = 0.5) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=timeout_s)
+        self._thread = None
+
+    def _run(self) -> None:
+        last_seq = 0
+        latest = self.ring.latest() if self.ring is not None else None
+        if latest is not None:
+            last_seq = int(latest.seq)
+        cursor_mono = time.monotonic()
+        while not self._stop_event.is_set():
+            sample = self.ring.wait_change_after(
+                cursor_mono,
+                timeout_s=self.poll_interval_s,
+                poll_fn=self.poll_fn,
+                poll_interval_s=self.poll_interval_s,
+            )
+            if sample is None or sample.seq <= last_seq:
+                continue
+            last_seq = int(sample.seq)
+            cursor_mono = float(sample.captured_mono)
+            self.frames_inspected += 1
+            sig = self.watch.observe(
+                frame_size=(int(sample.width), int(sample.height)),
+                changed_bbox=sample.changed_bbox,
+                now_mono=sample.captured_mono,
+            )
+            if sig.should_replan:
+                self._novel_seen += 1
+                # Allow 1 initial video candidate frame to seed _candidate_area when warmup_learn_frames > 0
+                if self._novel_seen <= self.warmup_learn_frames:
+                    continue
+                self.trigger_signal = sig
+                self.interrupted_event.set()
+                if callable(self.on_interrupt):
+                    try:
+                        self.on_interrupt(sig)
+                    except Exception:
+                        pass
+                if self.stop_on_first_novel:
+                    return
+
+
+def smart_wait_with_replan(
+    ctx_or_driver: Any,
+    duration_s: float,
+    *,
+    watch: ReplanWatch | None = None,
+    prefer_stream: bool = False,
+    poll_interval_s: float = 0.10,
+    warmup_learn_frames: int = 1,
+    auto_dismiss_popup: bool = False,
+) -> dict[str, Any]:
+    """Wait up to ``duration_s`` while watching ``FrameRing`` for unexpected static-region popups.
+
+    Unlike a blind ``time.sleep(duration_s)``, playing video rectangles are automatically learned
+    and exempted, while a novel dialog/close-badge appearing mid-wait interrupts immediately.
+    """
+    from phone_pilot.core.capture.frame_ring import (
+        ensure_android_frame_stream,
+        get_device_frame_ring,
+    )
+
+    driver = getattr(ctx_or_driver, "driver", ctx_or_driver)
+    serial = str(
+        getattr(ctx_or_driver, "device_serial", "")
+        or getattr(driver, "device_serial", "")
+        or getattr(driver, "_device_serial", "")
+        or "default"
+    )
+    ring = get_device_frame_ring(serial)
+    poller = ensure_android_frame_stream(serial, wait_first_frame_s=0.6) if (prefer_stream and serial != "default") else None
+    stream_live = bool(poller is not None and poller.is_alive())
+
+    def _grab() -> bytes | None:
+        scr = getattr(driver, "screen", None)
+        if scr is not None and hasattr(scr, "screenshot"):
+            return scr.screenshot()
+        if callable(ctx_or_driver):
+            return ctx_or_driver()
+        return None
+
+    if ring.latest() is None and not stream_live:
+        seed = _grab()
+        if seed:
+            ring.push(seed, captured_mono=time.monotonic() - 0.001, force=True)
+
+    t0 = time.monotonic()
+    eff_watch = watch or ReplanWatch(cooldown_s=0.25, min_area_ratio=0.02)
+    with BackgroundReplanMonitor(
+        ring,
+        watch=eff_watch,
+        poll_fn=None if stream_live else _grab,
+        poll_interval_s=poll_interval_s,
+        warmup_learn_frames=warmup_learn_frames,
+    ) as mon:
+        interrupted = mon.interrupted_event.wait(timeout=max(0.01, float(duration_s)))
+
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+    sig = mon.trigger_signal
+    popup_result: dict[str, Any] | None = None
+    if interrupted and auto_dismiss_popup and driver is not None:
+        try:
+            from phone_pilot.script_api.popup_guard import PopupGuard
+
+            popup_result = PopupGuard(ctx_or_driver).check_and_dismiss(max_rounds=1)
+        except Exception as exc:
+            popup_result = {"ok": False, "error": str(exc)}
+
+    return {
+        "ok": True,
+        "interrupted": bool(interrupted),
+        "reason": sig.reason if sig is not None else "completed_full_wait",
+        "changed_bbox": list(sig.changed_bbox) if (sig and sig.changed_bbox) else None,
+        "known_video_areas": [list(b) for b in eff_watch.changing_areas],
+        "replans_skipped": eff_watch.replans_skipped,
+        "frames_inspected": mon.frames_inspected,
+        "via": "scrcpy_ring" if stream_live else "discrete_poll",
+        "elapsed_ms": elapsed_ms,
+        "popup_dismiss": popup_result,
+    }

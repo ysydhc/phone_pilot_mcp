@@ -839,6 +839,55 @@ _register(
     )
 )
 
+_register(
+    ToolContract(
+        "phone_detect_icons",
+        "B",
+        required_keys_when_ok=["ok", "icon_count", "icons"],
+        required_keys_when_error=["ok", "error"],
+        optional_keys=["device_serial", "platform"],
+    )
+)
+
+_register(
+    ToolContract(
+        "phone_smart_wait",
+        "B",
+        required_keys_when_ok=["ok", "interrupted", "reason", "elapsed_ms"],
+        required_keys_when_error=["ok", "error"],
+        optional_keys=[
+            "device_serial",
+            "platform",
+            "changed_bbox",
+            "known_video_areas",
+            "replans_skipped",
+            "frames_inspected",
+            "via",
+            "popup_dismiss",
+        ],
+    )
+)
+
+_register(
+    ToolContract(
+        "phone_stream_explore",
+        "B",
+        required_keys_when_ok=["ok", "done", "steps_executed", "solidified_replay_steps"],
+        required_keys_when_error=["ok", "error"],
+        optional_keys=[
+            "device_serial",
+            "platform",
+            "answer",
+            "rounds",
+            "first_action_ttfa_ms",
+            "elapsed_ms",
+            "stale_aborts",
+            "speculative_cancels",
+            "working_notes",
+        ],
+    )
+)
+
 
 # ---------------------------------------------------------------------------
 # Public API

@@ -95,15 +95,23 @@ def register_safety_policy_tools(mcp_server: Any) -> None:
         target_package: str = "",
         allowed_packages: list[str] | None = None,
         allow_scoped_clear_data: bool | None = None,
+        enforce_floor: bool | None = None,
     ) -> dict[str, Any]:
-        """查询或配置 MCP 运行时安全策略门（standard / headless_scoped / dry_run）。
+        """查询或配置 MCP 运行时安全策略门（standard / headless_scoped / dry_run + 全入口词表地板开关）。
         Query or configure runtime MCP execution safety policy.
 
         - ``headless_scoped``: 供后台无人值守 Subagent 直连 MCP 巡检使用；包内读写免确认直通，
           卸载/越界跳转/高危词表直接返回结构化 ``SAFETY_BLOCKED`` 而非阻塞挂起。
         - ``dry_run``: 零副作用预演态，动作类工具仅返回规划参数不实际派发设备事件。
+        - ``enforce_floor``: 在 ``standard`` 模式下也开启全入口（坐标/元素编号/文案/输入提交）11 国高危词表地板拦截。
         """
-        if not mode and not target_package and allowed_packages is None and allow_scoped_clear_data is None:
+        if (
+            not mode
+            and not target_package
+            and allowed_packages is None
+            and allow_scoped_clear_data is None
+            and enforce_floor is None
+        ):
             snap = get_safety_policy()
             return {
                 "ok": True,
@@ -111,6 +119,7 @@ def register_safety_policy_tools(mcp_server: Any) -> None:
                 "target_package": snap.target_package,
                 "allowed_packages": sorted(snap.allowed_packages),
                 "allow_scoped_clear_data": snap.allow_scoped_clear_data,
+                "enforce_floor": bool(snap.enforce_floor or snap.mode == "headless_scoped"),
             }
         try:
             return set_safety_policy(
@@ -118,6 +127,7 @@ def register_safety_policy_tools(mcp_server: Any) -> None:
                 target_package=target_package if target_package else None,
                 allowed_packages=allowed_packages,
                 allow_scoped_clear_data=allow_scoped_clear_data,
+                enforce_floor=enforce_floor,
             )
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}

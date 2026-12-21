@@ -519,6 +519,19 @@ def _phone_vision_find_sync(
             if not eff_action and tap:
                 eff_action = "tap"
             if eff_action and center:
+                from phone_pilot.core.guard.safety_floor import check_point_tap_safety
+
+                safety_block = check_point_tap_safety(
+                    plat=plat,
+                    serial=resolved or "",
+                    x=int(center[0]),
+                    y=int(center[1]),
+                    tool_name="phone_vision_find",
+                    driver=getattr(ctx, "driver", None),
+                    explicit_label=str(res.get("text") or prompt or ""),
+                )
+                if safety_block is not None:
+                    return safety_block
                 act_res = _sym("perform_element_action")(ctx, center, action=eff_action, bounds=bounds)
                 res["action_result"] = act_res
                 if eff_action == "tap":
@@ -709,6 +722,19 @@ def _phone_ime_find_sync(
             if not eff_action and tap:
                 eff_action = "tap"
             if eff_action and center:
+                from phone_pilot.core.guard.safety_floor import check_point_tap_safety
+
+                safety_block = check_point_tap_safety(
+                    plat=plat,
+                    serial=resolved or "",
+                    x=int(center[0]),
+                    y=int(center[1]),
+                    tool_name="phone_ime_find",
+                    driver=getattr(ctx, "driver", None),
+                    explicit_label=str(res.get("text") or prompt or ""),
+                )
+                if safety_block is not None:
+                    return safety_block
                 act_res = _sym("perform_element_action")(ctx, center, action=eff_action, bounds=bounds)
                 res["action_result"] = act_res
                 if eff_action == "tap":

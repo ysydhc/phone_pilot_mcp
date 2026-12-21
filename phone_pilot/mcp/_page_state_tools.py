@@ -372,10 +372,10 @@ def _ocr_fallback_elements_and_texts(
     try:
         ocr_boxes = ocr_image(work_bytes, lang=lang, psm=6)
     except Exception:
-        if lang != "eng":
-            ocr_boxes = ocr_image(work_bytes, lang="eng", psm=6)
-        else:
-            raise
+        try:
+            ocr_boxes = ocr_image(work_bytes, lang="eng", psm=6) if lang != "eng" else []
+        except Exception:
+            ocr_boxes = []
 
     raw_boxes: list[dict[str, Any]] = []
     for b in ocr_boxes:
@@ -394,7 +394,13 @@ def _ocr_fallback_elements_and_texts(
         nb["center_y"] = by + bh // 2
         raw_boxes.append(nb)
     if not raw_boxes:
-        return [], []
+        try:
+            from phone_pilot.extensions.vision.icon_detect import detect_pure_graphic_icons
+
+            only_icons = detect_pure_graphic_icons(png_bytes, roi=roi, max_icons=10)
+            return only_icons, []
+        except Exception:
+            return [], []
 
     # Cluster words into horizontal visual rows first (avoiding per-word height division skew),
     # then sort each row left-to-right and merge adjacent words in the same phrase.
@@ -461,6 +467,25 @@ def _ocr_fallback_elements_and_texts(
                 "source": "ocr_fallback",
             }
         )
+
+    # Augment OCR text with 0-LLM pure-graphic icon candidates (e.g. textless [icon:close_x] / [icon:menu])
+    try:
+        from phone_pilot.extensions.vision.icon_detect import detect_pure_graphic_icons
+
+        icon_elems = detect_pure_graphic_icons(
+            png_bytes,
+            existing_elements=elements,
+            roi=roi,
+            max_icons=10,
+        )
+        if icon_elems:
+            elements.extend(icon_elems)
+            elements.sort(key=lambda e: (e["center"][1], e["center"][0]))
+            for idx_re, el_re in enumerate(elements):
+                el_re["index"] = idx_re
+    except Exception:
+        pass
+
     return elements, all_texts
 
 
@@ -682,6 +707,7 @@ async def phone_get_page_state(
     compress_screenshot: bool = True,
     note: str = "",
     clear_notes: bool = False,
+    include_icons: bool = False,
 ) -> dict:
     """获取当前页面完整状态快照（LLM 最优交互工具，支持跨页工作记忆 note）。
     Get complete page state snapshot in one call — optimized for LLM decision-making.
@@ -837,6 +863,29 @@ async def phone_get_page_state(
 
         ui_not_idle = bool(fallback_meta.get("ui_not_idle", False))
         ui_source = str(fallback_meta.get("ui_source") or "uia")
+
+        # Optional 0-LLM pure-graphic icon enrichment on Canvas/WebView or explicit include_icons=True
+        if include_icons and not ui_not_idle:
+            try:
+                from phone_pilot.extensions.vision.icon_detect import detect_pure_graphic_icons
+
+                raw_for_icons = fallback_meta.get("png_bytes")
+                if raw_for_icons is None:
+                    shot_i = driver.screen.screenshot()
+                    if isinstance(shot_i, (bytes, bytearray)):
+                        raw_for_icons = bytes(shot_i)
+                        fallback_meta["png_bytes"] = raw_for_icons
+                if raw_for_icons:
+                    extra_icons = detect_pure_graphic_icons(
+                        raw_for_icons, existing_elements=elements, max_icons=10
+                    )
+                    if extra_icons:
+                        elements.extend(extra_icons)
+                        elements.sort(key=lambda e: (e["center"][1], e["center"][0]))
+                        for idx_i, el_i in enumerate(elements):
+                            el_i["index"] = idx_i
+            except Exception:
+                pass
 
         table_id = _cache_page_elements(
             plat, serial, include_invisible, elements, scrollable_areas, all_texts
@@ -1102,30 +1151,22 @@ async def phone_tap_element(
                 }
             elem = verified_elem
 
-        # Enforce headless_scoped destructive floor on resolved element label before tapping
-        from phone_pilot.core.guard.safety_floor import assess_element_floor, get_safety_policy
-
-        pol = get_safety_policy()
-        if pol.mode == "headless_scoped":
-            dlg_ctx = "dialog" if elem.get("layer") == "dialog" else ""
-            verdict = assess_element_floor(
-                str(elem.get("label") or ""),
-                elem_type=str(elem.get("type") or ""),
-                dialog_text=dlg_ctx,
-                blacklist=pol.destructive_terms,
-            )
-            if not verdict["allowed"]:
-                return {
-                    "ok": False,
-                    "error": "SAFETY_BLOCKED",
-                    "policy": "headless_scoped",
-                    "tool": "phone_tap_element",
-                    "tier": verdict["tier"],
-                    "reason": verdict["reason"],
-                    "label": elem.get("label", ""),
-                }
+        # Enforce safety floor on resolved element + full dialog context before tapping
+        from phone_pilot.core.guard.safety_floor import check_point_tap_safety
 
         cx, cy = elem["center"]
+        safety_block = check_point_tap_safety(
+            plat=plat,
+            serial=serial,
+            x=int(cx),
+            y=int(cy),
+            tool_name="phone_tap_element",
+            driver=driver,
+            explicit_elem=elem,
+            live_elements=elements,
+        )
+        if safety_block is not None:
+            return safety_block
 
         # Tap and immediately invalidate pre-tap UI snapshot
         tap_result = driver.input.tap(cx, cy)

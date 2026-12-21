@@ -766,6 +766,11 @@
           "title": "Focus",
           "type": "string"
         },
+        "include_icons": {
+          "default": false,
+          "title": "Include Icons",
+          "type": "boolean"
+        },
         "include_invisible": {
           "default": false,
           "title": "Include Invisible",

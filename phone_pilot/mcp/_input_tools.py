@@ -72,6 +72,18 @@ async def phone_tap(
                 return {"ok": False, "error": "failed_to_get_screen_size"}
             tx = max(0, min(int(w) - 1, int(min(999, tx) / 1000.0 * int(w)) if tx < 1000 else int(w) - 1))
             ty = max(0, min(int(h) - 1, int(min(999, ty) / 1000.0 * int(h)) if ty < 1000 else int(h) - 1))
+        from phone_pilot.core.guard.safety_floor import check_point_tap_safety
+
+        safety_block = check_point_tap_safety(
+            plat=p,
+            serial=s,
+            x=tx,
+            y=ty,
+            tool_name="phone_tap",
+            driver=drv,
+        )
+        if safety_block is not None:
+            return safety_block
         result = drv.input.tap(tx, ty, wait_s=wait_s)
         result["x"] = tx
         result["y"] = ty
@@ -165,15 +177,20 @@ def _phone_tap_text_sync(
                     )
                     q_low = text.strip().lower()
                     q_nospace = "".join(q_low.split())
+                    icon_alias = f"[icon:{q_low}]" if q_low in ("close_x", "menu", "more", "back") else ""
                     ocr_hits: list[dict[str, Any]] = []
                     for oe in ocr_elems:
                         lbl = str(oe.get("label") or "").strip()
                         lbl_low = lbl.lower()
                         lbl_nospace = "".join(lbl_low.split())
                         is_hit = (
-                            (lbl_low == q_low or lbl_nospace == q_nospace)
+                            (lbl_low == q_low or lbl_nospace == q_nospace or (bool(icon_alias) and lbl_low == icon_alias))
                             if match_mode == "exact"
-                            else (q_low in lbl_low or (len(q_nospace) >= 2 and q_nospace in lbl_nospace))
+                            else (
+                                q_low in lbl_low
+                                or (bool(icon_alias) and lbl_low == icon_alias)
+                                or (len(q_nospace) >= 2 and q_nospace in lbl_nospace)
+                            )
                         )
                         if is_hit:
                             c = oe.get("center") or [0, 0]
@@ -223,6 +240,21 @@ def _phone_tap_text_sync(
         elem = elements[index]
         cx = elem.get("center_x") or elem.get("center", [0, 0])[0]
         cy = elem.get("center_y") or elem.get("center", [0, 0])[1]
+
+        from phone_pilot.core.guard.safety_floor import check_point_tap_safety
+
+        safety_block = check_point_tap_safety(
+            plat=resolved_plat,
+            serial=resolved_serial,
+            x=int(cx),
+            y=int(cy),
+            tool_name="phone_tap_text",
+            driver=driver,
+            explicit_elem=elem,
+            explicit_label=text,
+        )
+        if safety_block is not None:
+            return safety_block
 
         tap_res = driver.input.tap(cx, cy, wait_s=wait_s)
         ui_snapshot_cache.invalidate_device_ui(resolved_serial, platform=resolved_plat)
@@ -411,6 +443,18 @@ async def phone_long_press(
                 return {"ok": False, "error": "failed_to_get_screen_size"}
             lx = max(0, min(int(w) - 1, int(min(999, lx) / 1000.0 * int(w)) if lx < 1000 else int(w) - 1))
             ly = max(0, min(int(h) - 1, int(min(999, ly) / 1000.0 * int(h)) if ly < 1000 else int(h) - 1))
+        from phone_pilot.core.guard.safety_floor import check_point_tap_safety
+
+        safety_block = check_point_tap_safety(
+            plat=p,
+            serial=s,
+            x=lx,
+            y=ly,
+            tool_name="phone_long_press",
+            driver=drv,
+        )
+        if safety_block is not None:
+            return safety_block
         res = drv.input.long_press(lx, ly, duration_ms=duration_ms)
         res["x"], res["y"] = lx, ly
         res["coord_space"] = space

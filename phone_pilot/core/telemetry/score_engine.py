@@ -35,6 +35,7 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset({
     "phone_res_get",
     "phone_load_ui_graph",
     "phone_decide",
+    "phone_detect_icons",
     "phone_set_safety_policy",
 })
 
