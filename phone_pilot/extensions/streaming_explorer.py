@@ -152,7 +152,7 @@ def stream_openai_sse_deltas(
     messages: list[dict[str, Any]],
     *,
     config: VisionGroundingConfig | None = None,
-    max_tokens: int = 384,
+    max_tokens: int = 1024,
 ) -> Iterable[str]:
     """Yield streaming text deltas from an OpenAI-compatible SSE Chat Completions endpoint."""
     cfg = config or VisionGroundingConfig.from_env()
@@ -384,12 +384,25 @@ class StreamingDSLExplorer:
             return ({"ok": True, "op": "done", "done": True, "answer": str(cmd.args.get("text") or "")}, None)
 
         if cmd.op == "back":
-            res = self.driver.input.keyevent("KEYCODE_BACK")
-            return ({"ok": bool(res.get("ok", True)), "op": "back"}, {"action": "back", "zero_llm_replay": {"tool": "phone_go_back"}})
+            go_back_fn = getattr(self.driver, "go_back", None)
+            if callable(go_back_fn):
+                res = go_back_fn()
+            else:
+                res = self.driver.input.keyevent("KEYCODE_BACK")
+            ok = bool((res or {}).get("ok", True)) if isinstance(res, dict) else bool(res)
+            rec: dict[str, Any] = {"ok": ok, "op": "back"}
+            if isinstance(res, dict) and res.get("error"):
+                rec["error"] = res["error"]
+            return (rec, {"action": "back", "zero_llm_replay": {"tool": "phone_go_back"}})
 
         if cmd.op == "home":
-            res = self.driver.input.keyevent("KEYCODE_HOME")
-            return ({"ok": bool(res.get("ok", True)), "op": "home"}, {"action": "home", "zero_llm_replay": {"tool": "phone_go_home"}})
+            go_home_fn = getattr(self.driver, "go_home", None)
+            if callable(go_home_fn):
+                res = go_home_fn()
+            else:
+                res = self.driver.input.keyevent("KEYCODE_HOME")
+            ok = bool((res or {}).get("ok", True)) if isinstance(res, dict) else bool(res)
+            return ({"ok": ok, "op": "home"}, {"action": "home", "zero_llm_replay": {"tool": "phone_go_home"}})
 
         if cmd.op == "wait":
             dur_s = max(0.05, float(cmd.args.get("duration_ms") or 500) / 1000.0)
@@ -449,7 +462,7 @@ class StreamingDSLExplorer:
         if cmd.op == "tap_text":
             target = str(cmd.args.get("text") or "")
             r_tt = _phone_tap_text_sync(
-                self.device_serial, target, self.platform, "contains", 0, 0.25, True, None
+                self.device_serial, target, self.platform, "contains", 0, 0.45, True, None
             )
             if not r_tt.get("ok"):
                 return (r_tt, None)
@@ -482,8 +495,10 @@ class StreamingDSLExplorer:
             if blk is not None:
                 return (blk, None)
 
-            t_res = self.driver.input.tap(cx, cy, wait_s=0.2)
+            # Solidify BEFORE tap() executes so post-tap navigation cannot pollute
+            # the locator with elements from the destination page.
             loc = _solidify_from_elements_or_nodes(self.driver, elems, cx, cy)
+            t_res = self.driver.input.tap(cx, cy, wait_s=0.45)
             return (
                 {"ok": bool(t_res.get("ok", True)), "op": cmd.op, "center": [cx, cy], "locator": loc},
                 {"action": "tap", "locator": loc, "zero_llm_replay": loc.get("zero_llm_replay")},

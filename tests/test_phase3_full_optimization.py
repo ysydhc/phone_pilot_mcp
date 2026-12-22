@@ -365,3 +365,96 @@ def test_endogenous_streaming_dsl_explorer_ttfa_stale_abort_and_solidification()
     assert out["solidified_replay_steps"][0]["locator"]["strategy"] == "resource_id"
     ok_sc, miss_sc = validate_response("phone_stream_explore", out)
     assert ok_sc, f"contract mismatch: {miss_sc}"
+
+
+def test_streaming_explorer_pre_tap_solidification_ios_go_back_and_max_tokens() -> None:
+    import inspect
+
+    from phone_pilot.extensions.streaming_explorer import stream_openai_sse_deltas
+
+    sig = inspect.signature(stream_openai_sse_deltas)
+    assert sig.parameters["max_tokens"].default >= 1024
+
+    # Simulate navigation immediately upon tap(): destination screen replaces source screen.
+    nav_state = {"page": "settings"}
+    go_back_calls: list[str] = []
+    keyevent_calls: list[str] = []
+
+    def _mk_node(rid: str, text: str, bounds: tuple[int, int, int, int], center: tuple[int, int]):
+        class _N:
+            resource_id = rid
+            class_name = "android.widget.TextView"
+            content_desc = ""
+            clickable = True
+            scrollable = False
+            long_clickable = False
+            checkable = False
+            focusable = True
+            enabled = True
+            hint = ""
+
+            def __init__(self) -> None:
+                self.text = text
+
+            def bounds_tuple(self) -> tuple[int, int, int, int]:
+                return bounds
+
+            def center(self) -> tuple[int, int]:
+                return center
+
+        return _N()
+
+    class _NavUI:
+        def get_current_activity(self) -> dict:
+            return {"package": "com.apple.Preferences", "activity": ""}
+
+        def dump_ui_nodes(self) -> list:
+            if nav_state["page"] == "settings":
+                return [_mk_node("wifi_row", "Wi-Fi", (0, 400, 1000, 560), (500, 480))]
+            return [_mk_node("add_net_row", "Add network", (0, 400, 1000, 560), (500, 480))]
+
+    class _NavScreen:
+        def get_screen_size(self) -> tuple[int, int]:
+            return (1000, 2000)
+
+        def screenshot(self) -> bytes:
+            return _make_canvas_icons_png(250, 500)
+
+    class _NavInput:
+        def tap(self, x: int, y: int, wait_s: float = 0.2) -> dict:
+            # Flip page synchronously to simulate navigation during tap().
+            nav_state["page"] = "wifi"
+            return {"ok": True}
+
+        def keyevent(self, code: str) -> dict:
+            keyevent_calls.append(code)
+            return {"ok": False, "error": "not_supported"}
+
+    class _NavDrv:
+        ui = _NavUI()
+        screen = _NavScreen()
+        input = _NavInput()
+
+        def go_back(self) -> dict:
+            go_back_calls.append("go_back")
+            nav_state["page"] = "settings"
+            return {"ok": True, "engine": "wda", "method": "edge_swipe"}
+
+    round_i = {"n": 0}
+
+    async def _ios_stream(_msgs: list[dict]):
+        round_i["n"] += 1
+        if round_i["n"] == 1:
+            yield 'click 500 240\nback\n'
+        else:
+            yield 'done "ok"\n'
+
+    explorer = StreamingDSLExplorer(_NavDrv(), device_serial="ios-test", platform="ios", stream_fn=_ios_stream)
+    out = asyncio.run(explorer.run_goal("Open Wi-Fi then go back", max_rounds=3, include_screenshot=False))
+    assert out["ok"] is True and out["done"] is True
+    assert out["stale_aborts"] == 0
+    assert keyevent_calls == []
+    assert go_back_calls == ["go_back"]
+    # MUST solidify source element "wifi_row", NOT destination "add_net_row"!
+    assert out["solidified_replay_steps"][0]["locator"]["value"] == "wifi_row"
+    assert out["solidified_replay_steps"][1]["action"] == "back"

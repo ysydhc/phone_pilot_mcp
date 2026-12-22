@@ -763,7 +763,7 @@ class iOSUIDriver:
             fast_hits = _wda_call(self._serial, _fast_lookup)
         except Exception:
             fast_hits = None
-        if isinstance(fast_hits, list):
+        if isinstance(fast_hits, list) and fast_hits:
             fast_hits = self._hydrate_if_truncated(fast_hits)
             return self._enrich_with_visibility(fast_hits)
 
@@ -1178,18 +1178,22 @@ class iOSDriver:
             pred_fn = getattr(client, "find_elements_by_predicate", None)
             if not callable(pred_fn):
                 return "", None
-            try:
-                hits = pred_fn(
-                    'type == "XCUIElementTypeNavigationBar" OR type == "XCUIElementTypeButton"',
-                    max_items=4,
-                )
-            except Exception:
-                return "", None
-            if not isinstance(hits, list) or not hits:
+            hits: list = []
+            # Avoid compound `visible == 1 AND (A OR B)` predicates which stall WDA on iOS 27 (~4-30s).
+            # Prefer a single fast query for native `BackButton` (~200ms) first.
+            for pred in ('name == "BackButton"', 'type == "XCUIElementTypeNavigationBar"'):
+                try:
+                    found = pred_fn(pred, max_items=2)
+                except Exception:
+                    found = []
+                if isinstance(found, list) and found:
+                    hits = found
+                    break
+            if not hits:
                 return "", None
             sig_parts: list[str] = []
             best_back: Optional[tuple[int, int, int]] = None
-            back_tokens = ("back", "返回", "戻る", "<", "‹")
+            back_tokens = ("back", "backbutton", "返回", "戻る", "<", "‹")
             close_tokens = ("close", "dismiss", "cancel", "关闭", "取消", "閉じる", "×", "✕")
             for h in hits:
                 if not isinstance(h, dict):
@@ -1224,54 +1228,77 @@ class iOSDriver:
             return "|".join(sig_parts), back_pt
 
         def _do(client):
-            pt_w, pt_h = 390, 844
-            try:
-                ws = client.window_size()
-                if (
-                    isinstance(ws, (tuple, list))
-                    and len(ws) == 2
-                    and isinstance(ws[0], (int, float))
-                    and int(ws[0]) > 0
-                ):
-                    pt_w, pt_h = int(ws[0]), int(ws[1])
-            except Exception:
-                pass
-
-            before = ""
-            try:
-                info = client.app_current()
-                before = info.get("bundleId", "") if isinstance(info, dict) else ""
-            except Exception:
-                before = ""
+            cached_pt = getattr(self, "_pt_size_cache", None)
+            if isinstance(cached_pt, tuple) and len(cached_pt) == 2 and cached_pt[0] > 0:
+                pt_w, pt_h = cached_pt
+            else:
+                pt_w, pt_h = 390, 844
+                try:
+                    ws = client.window_size()
+                    if (
+                        isinstance(ws, (tuple, list))
+                        and len(ws) == 2
+                        and isinstance(ws[0], (int, float))
+                        and int(ws[0]) > 0
+                    ):
+                        pt_w, pt_h = int(ws[0]), int(ws[1])
+                        self._pt_size_cache = (pt_w, pt_h)
+                except Exception:
+                    pass
 
             before_sig, fallback_back_pt = _probe_top_controls(client, pt_w, pt_h)
+            before = ""
+            if not before_sig:
+                try:
+                    info = client.app_current()
+                    before = info.get("bundleId", "") if isinstance(info, dict) else ""
+                except Exception:
+                    before = ""
+
+            # Fast-path: on iOS 17-27 apps exposing a native top-left `BackButton`, tap it directly
+            # instead of burning 1-15s on an edge-swipe that may stall WDA or be ignored.
+            if before_sig and ":BackButton:" in before_sig and fallback_back_pt is not None:
+                try:
+                    client.tap(int(fallback_back_pt[0]), int(fallback_back_pt[1]))
+                    time.sleep(0.25)
+                    after_fast, _ = _probe_top_controls(client, pt_w, pt_h)
+                    if after_fast != before_sig:
+                        return {
+                            "ok": True,
+                            "engine": "wda",
+                            "method": "navbar_or_modal_back",
+                            "tapped_pt": [int(fallback_back_pt[0]), int(fallback_back_pt[1])],
+                        }
+                except Exception:
+                    pass
 
             # 1) Primary: fluid W3C left-edge swipe back
             mid_y = max(200, int(pt_h * 0.46))
             end_x = max(240, int(pt_w * 0.64))
-            client.swipe(6, mid_y, end_x, mid_y, 0.22)
-            time.sleep(0.25)
-
-            after = ""
-            try:
-                info2 = client.app_current()
-                after = info2.get("bundleId", "") if isinstance(info2, dict) else ""
-            except Exception:
-                after = ""
-
-            if before and after and before != after:
-                return {"ok": True, "engine": "wda", "method": "edge_swipe"}
+            client.swipe(6, mid_y, end_x, mid_y, 0.16)
+            time.sleep(0.15)
 
             after_sig, after_back_pt = _probe_top_controls(client, pt_w, pt_h)
             if before_sig and after_sig and before_sig != after_sig:
                 return {"ok": True, "engine": "wda", "method": "edge_swipe"}
+
+            after = ""
+            if not before_sig or not after_sig:
+                try:
+                    info2 = client.app_current()
+                    after = info2.get("bundleId", "") if isinstance(info2, dict) else ""
+                except Exception:
+                    after = ""
+
+                if before and after and before != after:
+                    return {"ok": True, "engine": "wda", "method": "edge_swipe"}
 
             # 2) Fallback: tap top-left NavigationBar Back or modal corner Close button if edge-swipe was ignored
             tap_target = fallback_back_pt or after_back_pt
             if before_sig and before_sig == after_sig and tap_target is not None:
                 try:
                     client.tap(int(tap_target[0]), int(tap_target[1]))
-                    time.sleep(0.25)
+                    time.sleep(0.15)
                     after_sig2, _ = _probe_top_controls(client, pt_w, pt_h)
                     if after_sig2 != before_sig:
                         return {
@@ -1286,6 +1313,14 @@ class iOSDriver:
             res: dict = {"ok": True, "engine": "wda"}
             if (before and after and before == after) and (not before_sig or before_sig == after_sig):
                 res["warning"] = "go_back_may_not_have_worked"
+            elif before_sig and before_sig == after_sig and not before:
+                try:
+                    info_b = client.app_current()
+                    b_id = info_b.get("bundleId", "") if isinstance(info_b, dict) else ""
+                except Exception:
+                    b_id = ""
+                if b_id:
+                    res["warning"] = "go_back_may_not_have_worked"
             return res
 
         result = _wda_call(self._device_serial, _do)

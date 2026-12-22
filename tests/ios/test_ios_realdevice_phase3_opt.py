@@ -300,6 +300,79 @@ def test_go_back_same_bundle_ui_delta_no_false_warning_and_navbar_fallback():
     assert r2["method"] == "navbar_or_modal_back"
     c2.tap.assert_called_once_with(42, 72)
 
+    # Case C: Verify redundant app_current() & window_size() roundtrips are skipped when top-bar delta proves navigation.
+    c3 = MagicMock()
+    c3.window_size.return_value = (440, 956)
+    c3.find_elements_by_predicate.side_effect = [
+        [{"type": "XCUIElementTypeButton", "name": "Back", "label": "Back", "rect": {"x": 12, "y": 54, "width": 60, "height": 36}}],
+        [{"type": "XCUIElementTypeStaticText", "name": "General", "label": "General", "rect": {"x": 170, "y": 54, "width": 100, "height": 36}}],
+        [{"type": "XCUIElementTypeButton", "name": "Back", "label": "Back", "rect": {"x": 12, "y": 54, "width": 60, "height": 36}}],
+        [{"type": "XCUIElementTypeStaticText", "name": "Settings", "label": "Settings", "rect": {"x": 170, "y": 54, "width": 100, "height": 36}}],
+    ]
+    drv3 = iOSDriver(FAKE_UDID)
+    with patch("phone_pilot.ios.driver._wda_call", side_effect=lambda s, fn: fn(c3)):
+        assert drv3.go_back()["method"] == "edge_swipe"
+        assert drv3.go_back()["method"] == "edge_swipe"
+    assert c3.window_size.call_count == 1
+    assert c3.app_current.call_count == 0
+    # Must NOT use slow compound `visible == 1 AND (... OR ...)` predicate that stalls iOS 27 WDA.
+    first_pred = c3.find_elements_by_predicate.call_args_list[0].args[0]
+    assert "visible == 1" not in first_pred and " OR " not in first_pred
+
+
+def test_wda_predicate_preserves_attribute_name_and_empty_fast_hits_falls_back_to_source():
+    client = StdlibWdaClient("http://127.0.0.1:8299")
+
+    def _fake_http(method: str, path: str, data=None, *, timeout_s=None):
+        if path == "/session":
+            return {"sessionId": "sid-1", "value": {"sessionId": "sid-1"}}
+        if path.endswith("/elements"):
+            return {"value": [{"ELEMENT": "e1"}]}
+        if path.endswith("/rect"):
+            return {"value": {"x": 20, "y": 380, "width": 400, "height": 52}}
+        if path.endswith("/text"):
+            return {"value": "About"}
+        if path.endswith("/attribute/name"):
+            return {"value": "com.apple.settings.general.about"}
+        if path.endswith("/name"):
+            return {"value": "XCUIElementTypeCell"}
+        return {"value": {}}
+
+    with patch.object(client.http, "request", side_effect=_fake_http):
+        hits = client.find_elements_by_predicate('name == "com.apple.settings.general.about"')
+    assert len(hits) == 1
+    assert hits[0]["name"] == "com.apple.settings.general.about"
+    assert hits[0]["label"] == "About"
+
+    # When predicate fast-path returns [], iOSUIDriver.find_elements must fall back to /source!
+    ui_drv = iOSUIDriver(FAKE_UDID)
+    fallback_src = {
+        "type": "XCUIElementTypeApplication",
+        "name": "Settings",
+        "rect": {"x": 0, "y": 0, "width": 440, "height": 956},
+        "isVisible": True,
+        "children": [
+            {
+                "type": "XCUIElementTypeCell",
+                "name": "com.apple.settings.general.about",
+                "label": "About",
+                "isEnabled": True,
+                "isVisible": True,
+                "rect": {"x": 20, "y": 380, "width": 400, "height": 52},
+            }
+        ],
+    }
+    with (
+        patch("phone_pilot.ios.driver.automator.find_elements_fast_predicate", return_value=[]),
+        patch("phone_pilot.ios.driver._wda_call", side_effect=lambda s, fn: fn(MagicMock())),
+        patch.object(ui_drv, "_source", return_value=fallback_src) as mock_src,
+        patch.object(ui_drv, "_get_scale", return_value=3.0),
+    ):
+        found = ui_drv.find_elements({"resource_id": "com.apple.settings.general.about"})
+    assert mock_src.call_count == 1
+    assert len(found) == 1
+    assert found[0]["name"] == "com.apple.settings.general.about"
+
 
 def test_vip_paywall_occluded_feed_pruning_and_mislabeled_corner_close():
     """[pp #3] overFullScreen VIP paywall must prune occluded feed cells and dismiss mislabeled corner [X]."""

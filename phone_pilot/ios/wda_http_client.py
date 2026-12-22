@@ -378,12 +378,21 @@ class StdlibWdaClient:
                         continue
                     txt_r = self.http.get(f"/session/{sid}/element/{eid}/text", timeout_s=2.0)
                     lbl = str((txt_r.get("value") if isinstance(txt_r, dict) else None) or "")
+                    el_name = lbl
+                    if "name ==" in pred or "name CONTAINS" in pred or "name BEGINSWITH" in pred:
+                        try:
+                            nm_r = self.http.get(f"/session/{sid}/element/{eid}/attribute/name", timeout_s=2.0)
+                            nm_v = nm_r.get("value") if isinstance(nm_r, dict) else None
+                            if nm_v is not None and str(nm_v):
+                                el_name = str(nm_v)
+                        except Exception:
+                            pass
                     tp_r = self.http.get(f"/session/{sid}/element/{eid}/name", timeout_s=2.0)
                     tp = str((tp_r.get("value") if isinstance(tp_r, dict) else None) or "XCUIElementTypeAny")
                     out.append(
                         {
                             "type": tp,
-                            "name": lbl,
+                            "name": el_name,
                             "label": lbl,
                             "value": "",
                             "isEnabled": True,
