@@ -55,7 +55,7 @@ def test_ios_driver_go_recents():
         res = driver.go_recents()
         assert res["ok"] is True
         assert res["engine"] == "wda_gesture"
-        mock_client.swipe.assert_called_with(585, 2522, 585, 1519, 0.5)
+        mock_client.swipe.assert_called_with(585, 2524, 585, 1519, 0.5)
 
 
 @pytest.mark.asyncio

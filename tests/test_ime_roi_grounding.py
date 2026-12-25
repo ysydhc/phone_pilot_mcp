@@ -209,8 +209,9 @@ class TestVisionRoiGrounding:
 
         def fake_transport(url, headers, data, timeout):
             payload = json.loads(data.decode("utf-8"))
-            captured_payload["prompt"] = payload["messages"][0]["content"][0]["text"]
-            img_url = payload["messages"][0]["content"][1]["image_url"]["url"]
+            user_msg = next(m for m in payload["messages"] if m["role"] == "user")
+            captured_payload["prompt"] = user_msg["content"][0]["text"]
+            img_url = user_msg["content"][1]["image_url"]["url"]
             raw = base64.b64decode(img_url.split(",", 1)[1])
             arr = np.frombuffer(raw, np.uint8)
             decoded = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
