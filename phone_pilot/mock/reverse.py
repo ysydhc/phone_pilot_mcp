@@ -73,28 +73,26 @@ class ReverseManager:
 
     @property
     def _noop(self) -> bool:
-        """iOS simulator shares host loopback → no port forwarding required."""
-        if self._platform == "ios":
-            try:
-                from phone_pilot.ios.pmd.utils import detect_form_factor
+        """iOS never uses adb/hdc tunnels: simulators share host loopback, real devices connect over LAN."""
+        return self._platform == "ios"
 
-                return detect_form_factor(self._serial) != "real"
-            except Exception:
-                return True
-        return False
+    def is_ios_real_device(self) -> bool:
+        if self._platform != "ios":
+            return False
+        try:
+            from phone_pilot.ios.pmd.utils import detect_form_factor
+
+            return detect_form_factor(self._serial) == "real"
+        except Exception as e:
+            logger.debug("detect_form_factor error: %s", e)
+            return False
 
     def get_target_host(self) -> str:
         """Get the host IP accessible from the target device (127.0.0.1 or LAN IP)."""
-        if self._platform == "ios":
-            try:
-                from phone_pilot.ios.pmd.utils import detect_form_factor
+        if self.is_ios_real_device():
+            from phone_pilot.ios.proxy import get_host_lan_ip
 
-                if detect_form_factor(self._serial) == "real":
-                    from phone_pilot.ios.proxy import get_host_lan_ip
-
-                    return get_host_lan_ip()
-            except Exception:
-                pass
+            return get_host_lan_ip()
         return "127.0.0.1"
 
     # ------------------------------------------------------------------

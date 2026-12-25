@@ -35,6 +35,12 @@ def _fake_reverse_manager_cls(setup_ok: bool = True, teardown_ok: bool = True):
         def __init__(self, serial: str, **kwargs: Any) -> None:
             self._serial = serial
 
+        def get_target_host(self) -> str:
+            return "127.0.0.1"
+
+        def is_ios_real_device(self) -> bool:
+            return False
+
         def setup(self, port: int) -> dict:
             _FakeRM.calls.append(("setup", port))
             if setup_ok:

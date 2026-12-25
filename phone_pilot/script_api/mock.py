@@ -35,6 +35,7 @@ class _MockHandle:
     reverse: ReverseManager
     ctrl_port: int
     data_port: int
+    data_host: str = "127.0.0.1"
 
 
 # ---------------------------------------------------------------------------
@@ -64,17 +65,29 @@ def mock_server_start(
     Returns
     -------
     dict
-        ``{"ok": True, "ctrl_port": int, "data_port": int}`` on success,
-        ``{"ok": False, "error": str}`` on failure.
+        ``{"ok": True, "ctrl_port": int, "data_port": int, "data_host": str}`` on success
+        (``data_host`` is the address the device must use: 127.0.0.1, or the host LAN IP
+        for iOS real devices), ``{"ok": False, "error": str}`` on failure.
     """
     try:
         if ctx._mock_server is not None:
             h: _MockHandle = ctx._mock_server
-            return {"ok": True, "ctrl_port": h.ctrl_port, "data_port": h.data_port}
+            return {"ok": True, "ctrl_port": h.ctrl_port, "data_port": h.data_port, "data_host": h.data_host}
+
+        serial = ctx.device_serial or getattr(getattr(ctx, "driver", None), "device_serial", "")
+        reverse = ReverseManager(
+            serial, platform=getattr(ctx, "platform", "android")
+        )
+        data_host = reverse.get_target_host()
+        if reverse.is_ios_real_device() and data_host == "127.0.0.1":
+            return {
+                "ok": False,
+                "error": "ios_real_device_no_lan_ip: host has no LAN address reachable by the iPhone",
+            }
 
         store = RuleStore()
         log = RequestLog()
-        server = MockServer(store, log, ctrl_port=ctrl_port, data_port=data_port)
+        server = MockServer(store, log, ctrl_port=ctrl_port, data_port=data_port, data_host=data_host)
 
         start_result = server.start()
         if not start_result.get("ok"):
@@ -86,10 +99,6 @@ def mock_server_start(
         actual_data_port: int = server.data_port
         actual_ctrl_port: int = server.ctrl_port
 
-        serial = ctx.device_serial or getattr(getattr(ctx, "driver", None), "device_serial", "")
-        reverse = ReverseManager(
-            serial, platform=getattr(ctx, "platform", "android")
-        )
         rev_result = reverse.setup(actual_data_port)
         if not rev_result.get("ok"):
             server.stop()
@@ -115,11 +124,13 @@ def mock_server_start(
             reverse=reverse,
             ctrl_port=actual_ctrl_port,
             data_port=actual_data_port,
+            data_host=data_host,
         )
         return {
             "ok": True,
             "ctrl_port": actual_ctrl_port,
             "data_port": actual_data_port,
+            "data_host": data_host,
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}

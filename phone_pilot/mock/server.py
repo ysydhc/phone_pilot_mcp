@@ -299,7 +299,8 @@ class MockServer:
     """双端口本地 HTTP mock 服务 / Dual-port local HTTP mock server.
 
     ctrl_port: 控制面(规则管理、状态查询),只绑 127.0.0.1。
-    data_port: 数据面(App 请求打桩),绑 127.0.0.1,设备经 adb reverse 访问。
+    data_port: 数据面(App 请求打桩),默认绑 127.0.0.1,设备经 adb reverse 访问;
+               iOS 真机没有反向隧道,需传 data_host=<本机局域网 IP> 让设备直连。
     """
 
     def __init__(
@@ -309,11 +310,13 @@ class MockServer:
         *,
         ctrl_port: int = 0,
         data_port: int = 0,
+        data_host: str = "127.0.0.1",
     ) -> None:
         self._store = store
         self._log = log
         self._ctrl_port_req = ctrl_port
         self._data_port_req = data_port
+        self.data_host = data_host
 
         self._ctrl_server: ThreadingHTTPServer | None = None
         self._data_server: ThreadingHTTPServer | None = None
@@ -339,9 +342,17 @@ class MockServer:
                 ("127.0.0.1", self._ctrl_port_req), ctrl_handler
             )
             self._ctrl_server.request_queue_size = 128
-            self._data_server = ThreadingHTTPServer(
-                ("127.0.0.1", self._data_port_req), data_handler
-            )
+            try:
+                self._data_server = ThreadingHTTPServer(
+                    (self.data_host, self._data_port_req), data_handler
+                )
+            except OSError as exc:
+                self._ctrl_server.server_close()
+                self._ctrl_server = None
+                return {
+                    "ok": False,
+                    "error": f"data_bind_failed {self.data_host}:{self._data_port_req}: {exc}",
+                }
             self._data_server.request_queue_size = 128
 
             self._ctrl_thread = threading.Thread(
