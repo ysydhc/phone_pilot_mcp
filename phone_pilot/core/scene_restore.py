@@ -1611,6 +1611,7 @@ def _start_replay_mock_server(
     *,
     ctrl_port: int = 8081,
     data_port: int = 8090,
+    data_host: str = "127.0.0.1",
     device_port: int | None = None,
     scene_id: str | None = None,
 ) -> int:
@@ -1619,6 +1620,7 @@ def _start_replay_mock_server(
     rules_path = _resolve_mock_rules_path(Path(run_dir), scene_id=scene_id)
     if rules_path is None:
         return data_port
+    target_host = (data_host or "127.0.0.1").strip() or "127.0.0.1"
     try:
         from phone_pilot.mock.server import MockServer
         from phone_pilot.mock.rules import RuleStore, RequestLog
@@ -1627,6 +1629,7 @@ def _start_replay_mock_server(
         if (
             _REPLAY_MOCK_SERVER is None
             or not getattr(_REPLAY_MOCK_SERVER, "is_running", False)
+            or getattr(_REPLAY_MOCK_SERVER, "_data_host", "127.0.0.1") != target_host
             or (data_port != 0 and getattr(_REPLAY_MOCK_SERVER, "data_port", None) != data_port)
         ):
             if _REPLAY_MOCK_SERVER is not None and getattr(_REPLAY_MOCK_SERVER, "is_running", False):
@@ -1636,8 +1639,13 @@ def _start_replay_mock_server(
                     pass
             store = RuleStore()
             req_log = RequestLog()
-            _REPLAY_MOCK_SERVER = MockServer(store, req_log, ctrl_port=ctrl_port, data_port=data_port)
-            _REPLAY_MOCK_SERVER.start()
+            _REPLAY_MOCK_SERVER = MockServer(
+                store, req_log, ctrl_port=ctrl_port, data_port=data_port, data_host=target_host
+            )
+            start_res = _REPLAY_MOCK_SERVER.start()
+            if isinstance(start_res, dict) and not start_res.get("ok", True):
+                _REPLAY_MOCK_SERVER = None
+                raise RuntimeError(start_res.get("error", "mock_server_start_failed"))
         else:
             store = _REPLAY_MOCK_SERVER._store
             store.clear()
@@ -1663,7 +1671,7 @@ def _start_replay_mock_server(
                 raw_j = json.dumps(val, ensure_ascii=False)
                 raw_j = re.sub(
                     r"http://(?:127\.0\.0\.1|localhost):\d+",
-                    f"http://127.0.0.1:{url_target_port}",
+                    f"http://{target_host}:{url_target_port}",
                     raw_j,
                 )
                 return json.loads(raw_j)
@@ -1739,6 +1747,7 @@ def _inject_ios_mock_defaults(
     bundle_id: str,
     mock_port: int = 18090,
     *,
+    data_host: str = "127.0.0.1",
     root: Path | None = None,
 ) -> None:
     """Inject declarative `ios_defaults_template` from `pp_profile.json` into iOS Simulator container."""
@@ -1758,7 +1767,7 @@ def _inject_ios_mock_defaults(
         template = ios_cfg.get("ios_defaults_template")
         if not isinstance(template, dict) or not template:
             return
-        payload = render_ios_defaults_template(template, mock_port=mock_port)
+        payload = render_ios_defaults_template(template, mock_port=mock_port, data_host=data_host)
         if not payload:
             return
 
@@ -1835,8 +1844,20 @@ def _restore_scene_ios(
     raw_actions = m.get("actions", [])
     emit("step_start", step_index=1, title=planned_steps[0]["title"], detail=planned_steps[0]["detail"])
     t0 = time.time()
+    from phone_pilot.mock.reverse import ReverseManager
+
+    ios_rev = ReverseManager(device_serial, platform="ios")
+    ios_data_host = ios_rev.get_target_host()
+    if (
+        _resolve_mock_rules_path(root, scene_id=scene_id) is not None
+        and ios_rev.is_ios_real_device()
+        and ios_data_host == "127.0.0.1"
+    ):
+        raise SceneError("ios_real_device_no_lan_ip", "iOS 真机未检测到宿主机局域网 IP，无法直连本地 MockServer")
     driver = iOSDriver(device_serial)
-    actual_mock_port = _start_replay_mock_server(root, emit, ctrl_port=0, data_port=0, scene_id=scene_id)
+    actual_mock_port = _start_replay_mock_server(
+        root, emit, ctrl_port=0, data_port=0, data_host=ios_data_host, scene_id=scene_id
+    )
     emit(
         "step_done",
         step_index=1,
@@ -1899,8 +1920,11 @@ def _restore_scene_ios(
 
         # Step 3: launch
         if len(raw_actions) >= 2 and raw_actions[1].get("type") == "launch":
-            if _resolve_mock_rules_path(root, scene_id=scene_id) is not None and actual_mock_port > 0:
-                _inject_ios_mock_defaults(device_serial, bundle_id, mock_port=actual_mock_port, root=root)
+            has_mock_rules = _resolve_mock_rules_path(root, scene_id=scene_id) is not None and actual_mock_port > 0
+            if has_mock_rules and not ios_rev.is_ios_real_device():
+                _inject_ios_mock_defaults(
+                    device_serial, bundle_id, mock_port=actual_mock_port, data_host=ios_data_host, root=root
+                )
             s3_t0 = time.time()
             emit("step_start", step_index=3, title=planned_steps[2]["title"], detail=planned_steps[2]["detail"])
             launch_res = driver.app.launch_app(bundle_id)
@@ -1914,6 +1938,18 @@ def _restore_scene_ios(
                 time.sleep(0.6)
             except Exception:
                 pass
+            if has_mock_rules and ios_rev.is_ios_real_device():
+                try:
+                    from phone_pilot.core.harness_bridge import AppHarnessClient
+
+                    hb = AppHarnessClient(platform="ios", device_serial=device_serial)
+                    try:
+                        if hb.wait_ready(timeout_s=3.0).get("ok"):
+                            hb.configure(env="test", mock_host=f"http://{ios_data_host}:{actual_mock_port}")
+                    finally:
+                        hb.close_tunnel()
+                except Exception:
+                    pass
             launch_pid = launch_res.get("pid", "ok") if isinstance(launch_res, dict) else "ok"
             emit(
                 "step_done",

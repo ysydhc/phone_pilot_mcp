@@ -112,3 +112,61 @@ def test_lan_ip_helper_returns_local_interface() -> None:
     lan = _lan_ip_or_skip()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind((lan, 0))
+
+
+def test_render_ios_defaults_template_uses_data_host() -> None:
+    from phone_pilot.core.pp_profile import render_ios_defaults_template
+
+    tpl = {"mockUrl": "{mock_host}/sdk/bid", "port": "{mock_port}"}
+    assert render_ios_defaults_template(tpl, mock_port=8123) == {
+        "mockUrl": "http://127.0.0.1:8123/sdk/bid",
+        "port": "8123",
+    }
+    assert render_ios_defaults_template(tpl, mock_port=8123, data_host="198.51.100.9") == {
+        "mockUrl": "http://198.51.100.9:8123/sdk/bid",
+        "port": "8123",
+    }
+
+
+def test_scene_restore_replay_mock_binds_lan_ip_and_rewrites_urls(tmp_path) -> None:
+    import json
+    from phone_pilot.core import scene_restore
+
+    lan = _lan_ip_or_skip()
+    (tmp_path / "mock_rules.json").write_text(
+        json.dumps([{"method": "GET", "path": "/sdk/bid", "status": 200, "body": {"img": "http://127.0.0.1:8090/media/a.png"}}]),
+        encoding="utf-8",
+    )
+    port = scene_restore._start_replay_mock_server(tmp_path, lambda *a, **kw: None, ctrl_port=0, data_port=0, data_host=lan)
+    try:
+        assert port > 0
+        with urllib.request.urlopen(f"http://{lan}:{port}/sdk/bid", timeout=3) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        assert payload["img"] == f"http://{lan}:{port}/media/a.png"
+    finally:
+        if scene_restore._REPLAY_MOCK_SERVER is not None:
+            scene_restore._REPLAY_MOCK_SERVER.stop()
+            scene_restore._REPLAY_MOCK_SERVER = None
+
+
+def test_restore_scene_ios_real_device_without_lan_ip_fails_loudly(tmp_path, monkeypatch) -> None:
+    import json
+    from phone_pilot.core import scene_restore
+
+    _as_ios_real_device(monkeypatch, "127.0.0.1")
+    (tmp_path / "mock_rules.json").write_text(json.dumps([{"method": "POST", "path": "/sdk/bid", "status": 200, "body": {}}]))
+    manifest = {"package": {"name": "com.example.demo"}, "actions": [{"type": "force_stop"}, {"type": "launch"}]}
+    with pytest.raises(scene_restore.SceneError) as exc_info:
+        scene_restore._restore_scene_ios(
+            root=tmp_path,
+            m=manifest,
+            digest="d0",
+            device_serial="00008150-0019750E21E2401C",
+            planned_steps=[{"title": "s1", "detail": ""}, {"title": "s2", "detail": ""}, {"title": "s3", "detail": ""}],
+            final_step_idx=3,
+            output={},
+            prefix="",
+            emit=lambda *a, **kw: None,
+            mode="online",
+        )
+    assert exc_info.value.code == "ios_real_device_no_lan_ip"

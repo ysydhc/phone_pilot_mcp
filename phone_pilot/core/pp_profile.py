@@ -139,9 +139,10 @@ def resolve_platform_package(
     return prof_pkg
 
 
-def render_ios_defaults_template(template: Any, *, mock_port: int) -> Any:
+def render_ios_defaults_template(template: Any, *, mock_port: int, data_host: str = "127.0.0.1") -> Any:
     """Recursively interpolate `{mock_host}`, `{mock_port}`, and `__UTC_NOW__` in plist templates."""
-    mock_host = f"http://127.0.0.1:{int(mock_port)}"
+    host = (data_host or "127.0.0.1").strip() or "127.0.0.1"
+    mock_host = f"http://{host}:{int(mock_port)}"
     now_utc = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
 
     def _walk(val: Any) -> Any:
